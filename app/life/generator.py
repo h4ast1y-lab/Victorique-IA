@@ -162,25 +162,32 @@ async def _ask_claude(system: str, user: str) -> str:
 
 async def _ask_local(system: str, user: str, backend: str) -> str:
     from app.models.events import ReasoningDelta
+    from app.models.llama_cpp_client import llama_cpp_client
     from app.models.llama_cpp_server_client import llama_cpp_server
     from app.models.ollama_client import ollama_client
+    from app.voice.resources import scheduler
 
-    if backend == "ollama":
-        client = ollama_client
-    else:
-        if not llama_cpp_server.available:
+    if not scheduler.try_acquire("life"):
+        raise RuntimeError("modelo local ocupado")
+    try:
+        if backend == "ollama" and not (llama_cpp_server.resident or llama_cpp_client.available):
+            client = ollama_client
+        elif backend != "ollama" and llama_cpp_server.available:
+            client = llama_cpp_server
+        else:
             raise RuntimeError("modelo local desligado")
-        client = llama_cpp_server
-    chunks: List[str] = []
-    async for token in client.chat_stream(
-        messages=[{"role": "user", "content": user}],
-        system_prompt=system,
-        temperature=0.9,
-        max_tokens=700,
-    ):
-        if not isinstance(token, ReasoningDelta):
-            chunks.append(str(token))
-    return "".join(chunks)
+        chunks: List[str] = []
+        async for token in client.chat_stream(
+            messages=[{"role": "user", "content": user}],
+            system_prompt=system,
+            temperature=0.9,
+            max_tokens=700,
+        ):
+            if not isinstance(token, ReasoningDelta):
+                chunks.append(str(token))
+        return "".join(chunks)
+    finally:
+        await asyncio.to_thread(scheduler.release, "life")
 
 
 async def ask_model(system: str, user: str, backend: str) -> str:

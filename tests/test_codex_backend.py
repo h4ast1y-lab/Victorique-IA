@@ -201,7 +201,7 @@ async def test_login_failure_suggests_codex_login(workspace):
 
 
 @pytest.mark.asyncio
-async def test_deep_thinking_turns_her_thought_into_voice_reasoning(workspace):
+async def test_deep_thinking_shows_codex_native_reasoning(workspace):
     process = FakeProcess([
         {"type": "thread.started", "thread_id": THREAD},
         {"type": "item.completed", "item": {"id": "r", "type": "reasoning", "text": "interno"}},
@@ -212,13 +212,11 @@ async def test_deep_thinking_turns_her_thought_into_voice_reasoning(workspace):
     backend = codex.CodexBackend(process_factory=factory_for(process), finder=lambda: ["codex"])
     conv_id = new_conversation("Pense.")
     events = await collect(backend.run_turn(conv_id, "Pense.", None, None, deep_thinking=True))
-    voice = [e for e in events if e["type"] == "reasoning"]
-    assert voice and all(e.get("voice") for e in voice)           # the model's own reasoning is hidden
-    assert "".join(e["content"] for e in voice).strip() == "Hm, simples."
+    reasoning = [e for e in events if e["type"] == "reasoning"]
+    assert reasoning == [{"type": "reasoning", "content": "interno", "deep": True}]
     assert "".join(e["content"] for e in events if e["type"] == "token") == "Resposta."
-    assert "reasoning_seconds" in events[-1]
-    assert assistant_messages(conv_id)[-1]["reasoning"] == "Hm, simples."
-    assert "<pensamento>" in process.prompt
+    assert not assistant_messages(conv_id)[-1]["reasoning"]
+    assert "Do not recite or repeatedly review instructions" in process.prompt
 
 
 def test_codex_mode_is_wired_into_the_app(client, monkeypatch):

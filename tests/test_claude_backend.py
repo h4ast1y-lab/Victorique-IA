@@ -317,7 +317,7 @@ def test_append_prompt_carries_avatar_instructions():
 
 
 @pytest.mark.asyncio
-async def test_deep_thinking_turns_her_thought_block_into_voice_reasoning():
+async def test_deep_thinking_shows_claude_native_reasoning():
     h = Harness([
         delta("thinking_delta", "native english"),
         delta("text_delta", "<pensamento>Hm, um caso"),
@@ -331,10 +331,9 @@ async def test_deep_thinking_turns_her_thought_block_into_voice_reasoning():
         ClaudeCodeBackend(h.factory).run_turn(conv, "oi", None, None, deep_thinking=True)
     )
     reasoning = [e for e in events if e["type"] == "reasoning"]
-    assert "".join(e["content"] for e in reasoning) == "Hm, um caso simples."
-    assert all(e.get("voice") for e in reasoning)
+    assert reasoning == [{"type": "reasoning", "content": "native english", "deep": True}]
     assert "".join(e["content"] for e in events if e["type"] == "token") == "Resolvido."
-    assert "<pensamento>" in h.options[0].system_prompt["append"]
+    assert "Do not recite or repeatedly review instructions" in h.options[0].system_prompt["append"]
     saved = _assistant_messages(conv)[-1]
     assert saved["content"] == "Resolvido."
-    assert saved["reasoning"] == "Hm, um caso simples."
+    assert not saved["reasoning"]

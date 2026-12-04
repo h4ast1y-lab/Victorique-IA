@@ -7,6 +7,7 @@
   <link rel="icon" href="/api/avatar/photo">
   <link rel="stylesheet" href="/ui/vendor/katex/katex.min.css">
   <link rel="stylesheet" href="/ui/css/style.css">
+  <link rel="stylesheet" href="/ui/css/voice.css">
 </head>
 <body>
   <!-- Icon sprite -->
@@ -204,6 +205,9 @@
 
       <footer class="chat-input-area">
         <div class="composer-wrap">
+          <div class="chat-voice-activity" id="chatVoiceActivity" role="status" hidden>
+            <span></span><progress aria-hidden="true"></progress>
+          </div>
           <div class="auth-bar" id="authBar" hidden>
             <div class="auth-icon"><svg class="ic"><use href="#i-shield"/></svg></div>
             <div class="auth-info">
@@ -241,10 +245,16 @@
                   <div class="popover" id="profileMenu" hidden role="menu"></div>
                 </div>
                 <button type="button" class="pill-btn think-toggle" id="btnDeepThinking" aria-pressed="false"
-                        title="Pensamento profundo: ela pensa em voz alta antes de responder">
+                        title="Mostrar a reflexão da Victorique num painel separado da resposta">
                   <svg class="ic ic-sm"><use href="#i-bulb"/></svg>
                   <span>Pensamento profundo</span>
                 </button>
+                <select id="reasoningLevel" class="pill-btn" aria-label="Intensidade do raciocínio" title="Com Pensamento profundo ligado, limita o raciocínio do llama.cpp. Outros motores recebem uma orientação de intensidade.">
+                  <option value="light">Leve</option>
+                  <option value="medium">Médio</option>
+                  <option value="high">Alto</option>
+                  <option value="maximum">Máximo</option>
+                </select>
                 <span class="turbo-badge" id="turboBadge" hidden title="Modo Turbo ligado: escrever arquivos e usar a internet não pede aprovação">
                   <svg class="ic ic-sm"><use href="#i-bolt"/></svg>Turbo
                 </span>
@@ -257,12 +267,14 @@
                     <option value="ollama">Local · Ollama</option>
                     <option value="claude-code">Claude Code</option>
                     <option value="codex">Codex</option>
+                    <option value="api">API personalizada</option>
                   </select>
                   <svg class="ic ic-sm"><use href="#i-down"/></svg>
                 </label>
                 <button type="button" class="icon-btn" id="btnVoiceListen" title="Ditar pelo microfone" aria-label="Ditar pelo microfone">
                   <svg class="ic"><use href="#i-mic"/></svg>
                 </button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnVoiceCancel" hidden>Cancelar ditado</button>
                 <button type="submit" class="send-btn" id="btnSend" title="Enviar" aria-label="Enviar">
                   <svg class="ic"><use href="#i-up"/></svg>
                 </button>
@@ -494,6 +506,21 @@
             <input type="text" id="prefCodexModel" data-pref="codex_model" placeholder="Padrão do Codex">
             <small class="hint">Vazio usa o padrão da sua conta. No modo Codex ela só lê e consulta arquivos; o Codex é instalado por você (npm install -g @openai/codex, depois codex login).</small>
           </div>
+          <fieldset class="thought-settings">
+            <legend>API personalizada</legend>
+            <div class="field"><label for="providerUrl">URL da API compatível com Chat Completions</label>
+              <input id="providerUrl" type="url" placeholder="URL base do provedor, incluindo /v1 se aplicável" autocomplete="off"></div>
+            <div class="field-row">
+              <div class="field grow"><label for="providerModel">Identificador do modelo</label><input id="providerModel" type="text" autocomplete="off"></div>
+              <div class="field grow"><label for="providerKey">Chave de API</label><input id="providerKey" type="password" autocomplete="new-password"></div>
+            </div>
+            <div class="toggle-row"><label for="providerTools">Permitir chamadas de ferramentas</label><input class="switch" id="providerTools" type="checkbox" checked></div>
+            <div class="inline-actions">
+              <button id="providerSave" type="button" class="btn btn-primary">Salvar API</button>
+              <button id="providerClearKey" type="button" class="btn btn-secondary" hidden>Remover chave</button>
+            </div>
+            <small id="providerStatus" class="hint" role="status">Nesse modo, as mensagens são enviadas ao endereço configurado.</small>
+          </fieldset>
           <div class="slider-group wide">
             <label for="prefTemperature">Criatividade (temperatura) <output id="valTemperature">0.7</output></label>
             <input type="range" id="prefTemperature" min="0" max="2" step="0.05" data-pref="temperature">
@@ -501,15 +528,15 @@
           </div>
           <div class="field-row">
             <div class="field grow">
-              <label for="prefMaxContext">Tamanho do contexto (tokens)</label><input type="number" id="prefMaxContext" min="2048" max="65536" step="1024" data-pref="max_context_tokens"></div><div class="field grow"><label for="prefMaxTokens">Tamanho máximo da resposta (tokens)</label>
-              <input type="number" id="prefMaxTokens" min="256" max="16384" step="256" data-pref="max_output_tokens">
+              <label for="prefMaxContext">Tamanho do contexto (tokens)</label>
+              <input type="number" id="prefMaxContext" min="2048" max="65536" step="1024" data-pref="max_context_tokens">
             </div>
             <div class="field grow">
-              <label for="prefHistory">Mensagens de histórico enviadas</label>
-              <input type="number" id="prefHistory" min="2" max="100" data-pref="max_history_messages">
+              <label for="prefMaxTokens">Tamanho máximo da resposta (tokens)</label>
+              <input type="number" id="prefMaxTokens" min="256" max="16384" step="256" data-pref="max_output_tokens">
             </div>
           </div>
-          <small class="hint">Temperatura, contexto, tamanho e histórico valem para os modos locais (Ollama e llama.cpp). Alterar o contexto reinicia o llama-server se estiver ativo.</small>
+          <small class="hint">Nos modos locais, a Victorique compacta o histórico automaticamente quando ele ocupa cerca de um sexto do contexto ou supera 2.304 tokens estimados. A conversa completa fica salva.</small>
           <div class="toggle-row">
             <div><strong>Consultar a biblioteca de documentos</strong><small>Busca trechos dos seus documentos para responder com citação de página.</small></div>
             <input type="checkbox" class="switch" data-pref="enable_rag">
@@ -528,14 +555,17 @@
               <button type="button" class="btn btn-primary btn-sm" id="btnTurboConfirm">Ligar o Turbo</button>
             </div>
           </div>
+          <fieldset class="thought-settings">
+          <legend><svg class="ic ic-sm"><use href="#i-bulb"/></svg> Pensamento profundo</legend>
           <div class="toggle-row">
-            <div><strong>Mostrar raciocínio do modelo</strong><small>Exibe o raciocínio interno do modelo, recolhido, acima da resposta. O Pensamento profundo aparece sempre.</small></div>
+            <div><strong>Raciocínio do modelo</strong><small>Exibe o raciocínio que o motor disponibiliza dentro do painel.</small></div>
             <input type="checkbox" class="switch" data-pref="show_reasoning">
           </div>
           <div class="toggle-row">
-            <div><strong>Mostrar uso de ferramentas</strong><small>Lista as ferramentas que a assistente usou em cada resposta.</small></div>
+            <div><strong>Uso de ferramentas</strong><small>Mostra a atividade de ferramentas apenas dentro do painel.</small></div>
             <input type="checkbox" class="switch" data-pref="show_tool_events">
           </div>
+          </fieldset>
         </section>
 
         <!-- Aparência -->
@@ -654,22 +684,232 @@
 
         <!-- Voz -->
         <section class="settings-section" data-section="voice">
-          <h2>Voz</h2>
-          <p class="section-lead">Fala e ditado rodam no seu computador.</p>
-          <h3>Laboratório de voz</h3>
-          <label for="vicVoiceText">Texto de teste</label>
+          <header class="voice-hero">
+            <div class="voice-hero-top">
+              <span class="voice-mark"><svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg></span>
+              <div>
+                <h2>Voz e reconhecimento</h2>
+                <p>Escolha como a Victorique fala e como ela recebe seu ditado.</p>
+              </div>
+              <span class="voice-local">Áudio local</span>
+            </div>
+            <div class="voice-summary" aria-live="polite">
+              <div><span>Síntese</span><strong id="voiceStatus">Verificando…</strong></div>
+              <div><span>Reconhecimento</span><strong id="voiceRecognitionStatus">Verificando…</strong></div>
+              <div><span>OmniVoice</span><strong id="voiceOmniStatus">Verificando…</strong></div>
+            </div>
+          </header>
+          <div class="voice-tabs" role="tablist" aria-label="Configurações de voz">
+            <button type="button" id="voiceTabSpeak" role="tab" aria-controls="voicePanelSpeak" aria-selected="true">Síntese</button>
+            <button type="button" id="voiceTabMic" role="tab" aria-controls="voicePanelMic" aria-selected="false" tabindex="-1">Reconhecimento</button>
+            <button type="button" id="voiceTabInstall" role="tab" aria-controls="voicePanelInstall" aria-selected="false" tabindex="-1">Instalação</button>
+            <button type="button" id="voiceTabAdvanced" role="tab" aria-controls="voicePanelAdvanced" aria-selected="false" tabindex="-1">Avançado</button>
+          </div>
+          <div id="voicePanelSpeak" role="tabpanel" aria-labelledby="voiceTabSpeak" class="voice-grid">
+            <section class="voice-card" aria-labelledby="voicePlaybackHeading">
+              <h3 id="voicePlaybackHeading">Reprodução</h3>
+              <div class="toggle-row"><div><strong>Ativar síntese de voz</strong><small>Exige um perfil compatível e confirmação explícita.</small></div><input type="checkbox" class="switch" id="voiceEnabled"></div>
+          <div class="toggle-row"><div><strong>Reprodução automática</strong><small>Lê as respostas concluídas quando a voz estiver ativa.</small></div><input type="checkbox" class="switch" id="voiceAutoPlay" checked></div>
+          <label for="voiceConversationLanguage">Idioma da conversa</label>
+          <select id="voiceConversationLanguage"><option value="pt">Português brasileiro</option><option value="ja">Japonês</option></select>
+          <label for="voiceSpeechLanguage">Idioma da voz</label>
+          <select id="voiceSpeechLanguage"><option value="pt">Português</option><option value="ja">Japonês</option></select>
+          <label for="voiceVolume" class="voice-volume-label">Volume <output id="voiceVolumeValue" for="voiceVolume">100%</output></label>
+          <input type="range" id="voiceVolume" min="0" max="1" step="0.05" value="1">
+          <label for="voiceOutput">Dispositivo de saída</label>
+          <select id="voiceOutput"><option value="">Padrão do Windows</option></select>
+          <div class="toggle-row"><div><strong>Interromper fala ao receber nova mensagem</strong></div><input type="checkbox" class="switch" id="voiceInterrupt" checked></div>
+          <div class="toggle-row"><div><strong>Comentários espontâneos em voz alta</strong><small>Desativados por padrão; requerem síntese ativa.</small></div><input type="checkbox" class="switch" id="voiceSpontaneous"></div>
+              <div class="inline-actions" id="voicePlaybackControls">
+            <button type="button" class="btn btn-secondary btn-sm" data-voice-action="pause">Pausar</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-voice-action="resume">Continuar</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-voice-action="stop">Interromper fala</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-voice-action="replay">Repetir</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-voice-action="clear">Limpar fila de reprodução</button>
+          </div>
+            </section>
+            <section class="voice-card voice-lab" aria-labelledby="voiceLabHeading">
+              <h3 id="voiceLabHeading">Laboratório de voz</h3>
+              <label for="vicVoiceText">Texto da prévia</label>
           <textarea id="vicVoiceText" maxlength="1200">Ora, era uma dedução bastante simples.</textarea>
+              <div class="inline-actions">
+                <button class="btn btn-primary btn-sm" id="voiceOmniPreview" type="button" disabled>Testar OmniVoice</button>
+                <button class="btn btn-secondary btn-sm" id="voiceUseOmni" type="button" disabled>Selecionar OmniVoice</button>
+                <button class="btn btn-secondary btn-sm" id="voiceGoInstall" type="button" hidden>Instalar OmniVoice</button>
+              </div>
+              <audio id="voiceOmniAudio" controls preload="none" hidden></audio>
+              <small id="vicVoiceMessage" role="status"></small>
           <label for="vicVoiceLang">Idioma</label>
           <select id="vicVoiceLang"><option value="pt">Português</option><option value="ja">Japonês</option></select>
           <label for="vicVoiceEmotion">Emoção</label>
           <select id="vicVoiceEmotion"><option>normal</option><option>brava</option><option>depois de acordar</option><option>empolgação</option><option>explicação</option><option>leve desprezo</option><option>medo</option><option>risadas</option><option>séria</option><option>tédio</option></select>
-          <button id="vicVoiceGenerate" type="button">Gerar áudio</button>
-          <div><audio controls preload="none" id="vicVoicePlayer" src="/api/tts/demo"></audio></div>
-          <small id="vicVoiceMessage" role="status">Ouça a demonstração ou gere uma fala com o seu texto.</small>
-          <div class="status-card" id="voiceStatus">Verificando voz…</div>
-          <div class="toggle-row">
-            <div><strong>Ler as respostas em voz alta</strong><small>Fala cada resposta assim que ela termina.</small></div>
-            <input type="checkbox" class="switch" data-pref="tts_speak_responses">
+              <div class="inline-actions">
+                <button id="vicVoiceGenerate" type="button" class="btn btn-secondary btn-sm" disabled>Ouvir voz selecionada</button>
+                <button id="vicVoiceTranslate" type="button" class="btn btn-secondary btn-sm">Traduzir para japonês</button>
+              </div>
+          <audio controls preload="none" hidden id="vicVoicePlayer"></audio>
+            </section>
+            <section class="voice-card voice-wide" aria-labelledby="voiceMotorHeading">
+              <h3 id="voiceMotorHeading">Motor e perfis</h3>
+              <label for="voiceRouting">Provedor de voz</label>
+          <select id="voiceRouting"><option value="auto">Automático</option><option value="omnivoice">OmniVoice</option><option value="chatterbox">Chatterbox</option><option value="disabled">Desativado</option></select>
+          <div class="status-card" id="voiceActiveProvider">Provedor ativo: nenhum</div>
+          <div id="voiceOmniControls">
+            <label for="voiceQuant">Modelo vocal / Quantização</label>
+            <select id="voiceQuant"><option value="Q8_0">OmniVoice Q8_0</option><option value="Q4_K_M">OmniVoice Q4_K_M (econômico)</option></select>
+            <label for="voiceRefinement">Refinamento da voz</label>
+            <select id="voiceRefinement"><option value="4">4 — Rápido</option><option value="8" selected>8 — Equilibrado</option><option value="16">16 — Alta qualidade</option><option value="32">32 — Refinamento máximo</option></select>
+            <small class="hint">Presets experimentais, não garantias de qualidade. Valem para os próximos trabalhos OmniVoice.</small>
+          </div>
+          <div id="voiceChatterControls" hidden>
+            <p class="hint">Modelo vocal: Chatterbox Multilingual V2. Não oferece refinamento nem quantização GGUF.</p>
+            <label for="voiceExpressiveness">Expressividade (Chatterbox; vazio = preset)</label>
+            <input type="number" id="voiceExpressiveness" min="0" max="2" step=".05" placeholder="Automático">
+            <label for="voiceCFG">Peso CFG (Chatterbox; vazio = preset)</label>
+            <input type="number" id="voiceCFG" min="0" max="1" step=".05" placeholder="Automático">
+          </div>
+          <label for="voiceIdentity">Voz selecionada</label>
+          <select id="voiceIdentity"><option value="">Escolher depois</option></select>
+          <label for="voiceFallbackIdentity">Voz secundária (Chatterbox)</label>
+          <select id="voiceFallbackIdentity"><option value="">Escolher depois</option></select>
+          <div class="inline-actions"><button type="button" class="btn btn-secondary btn-sm" id="voiceConfigurePrimary">Criar perfil de voz</button><button type="button" class="btn btn-secondary btn-sm" id="voiceConfigureSecondary">Criar perfil Chatterbox</button></div>
+          <label for="voiceIntensity">Intensidade emocional</label>
+          <input type="range" id="voiceIntensity" min="0" max="1" step="0.05" value="1">
+          <details class="voice-profile-editor" id="voiceProfileEditor">
+            <summary>Editor de perfil de voz</summary>
+            <div class="voice-profile-fields">
+            <fieldset><legend>Identidade</legend>
+            <label for="voiceProfileName">Nome do perfil</label>
+            <input id="voiceProfileName" type="text" maxlength="100">
+            <label for="voiceProfileProvider">Motor</label>
+            <select id="voiceProfileProvider"><option value="omnivoice">OmniVoice</option><option value="chatterbox">Chatterbox</option></select>
+            <label for="voiceProfileModel">Modelo</label>
+            <select id="voiceProfileModel"></select>
+            <div class="inline-actions"><label><input id="voiceProfilePT" type="checkbox" checked> Português</label><label><input id="voiceProfileJA" type="checkbox" checked> Japonês</label></div>
+            <label for="voiceProfileMode">Identidade</label>
+            <select id="voiceProfileMode"><option value="reference">Referência autorizada</option><option value="design">Design experimental (OmniVoice)</option></select>
+            </fieldset>
+            <fieldset id="voiceProfileSample"><legend>Amostra e transcrição</legend>
+            <label for="voiceProfileSource">Caminho da amostra vocal (WAV, MP3 ou FLAC)</label>
+            <input id="voiceProfileSource" type="text" placeholder="C:\…\referencia.wav">
+            <label for="voiceProfileImported">Amostras já importadas</label>
+            <select id="voiceProfileImported"><option value="">Selecione uma amostra</option></select>
+            <label for="voiceProfileReference">Nome da referência WAV privada</label>
+            <input id="voiceProfileReference" type="text">
+            <label for="voiceProfileTranscript">Transcrição da amostra</label>
+            <textarea id="voiceProfileTranscript" maxlength="4000" placeholder="Preenchida pelo Whisper ao importar. Revise antes de salvar."></textarea>
+            <details class="voice-profile-advanced" id="voiceProfileEncodedFields"><summary>Referência codificada (RVQ)</summary>
+            <label for="voiceProfileEncoded">Nome de referência RVQ (opcional, OmniVoice)</label>
+            <input id="voiceProfileEncoded" type="text">
+            <label for="voiceProfileCodec">Codec utilizado para criar o RVQ</label>
+            <select id="voiceProfileCodec"><option value="">Escolher se houver RVQ</option><option value="omnivoice-tokenizer-F32.gguf">F32 (instalado)</option></select>
+            </details>
+            <label><input id="voiceProfileAuthorized" type="checkbox"> Tenho autorização para usar esta referência.</label>
+            <div class="inline-actions">
+              <button type="button" id="voiceProfilePrepare" class="btn btn-secondary btn-sm">Validar caminho</button>
+              <button type="button" id="voiceProfileImport" class="btn btn-primary btn-sm">Importar e transcrever</button>
+              <button type="button" id="voiceProfileTranscribe" class="btn btn-secondary btn-sm">Transcrever referência</button>
+            </div>
+            </fieldset>
+            <fieldset><legend>Síntese</legend>
+            <label for="voiceProfileStyle">Atributos de design OmniVoice (opcionais)</label>
+            <input id="voiceProfileStyle" type="text" placeholder="female, young adult, moderate pitch">
+            <div class="field-row" id="voiceProfileChatter">
+              <div class="field"><label for="voiceProfileExaggeration">Expressividade (Chatterbox)</label><input id="voiceProfileExaggeration" type="number" min="0" max="2" step=".05" value=".50"></div>
+              <div class="field"><label for="voiceProfileCFG">Peso CFG (Chatterbox)</label><input id="voiceProfileCFG" type="number" min="0" max="1" step=".05" value=".50"></div>
+            </div>
+            <div class="field-row" id="voiceProfileOmni">
+              <div class="field"><label for="voiceProfileSeed">Semente (OmniVoice)</label><input id="voiceProfileSeed" type="number" min="0" max="2147483647" value="42"></div>
+              <div class="field"><label for="voiceProfileSteps">Refinamento (OmniVoice)</label><select id="voiceProfileSteps"><option value="4">4 — Rápido</option><option value="8" selected>8 — Equilibrado</option><option value="16">16 — Alta qualidade</option><option value="32">32 — Refinamento máximo</option></select></div>
+            </div>
+            <details class="voice-profile-advanced"><summary>Presets por emoção</summary>
+            <label for="voiceProfilePresets">Configuração JSON (opcional)</label>
+            <textarea id="voiceProfilePresets" placeholder="{}"></textarea>
+            </details>
+            </fieldset>
+            <div class="voice-profile-footer">
+            <small id="voiceProfileMessage" role="status">A importação só ocorre por ação explícita e com a síntese desativada.</small>
+            <button type="button" class="btn btn-primary" id="voiceProfileSave">Salvar perfil</button>
+            </div></div>
+          </details>
+          <details class="voice-profile-editor" id="voiceSavedProfiles">
+            <summary>Perfis salvos</summary>
+            <ul id="voiceSavedProfilesList" class="voice-saved-profiles"></ul>
+            <p id="voiceSavedProfilesStatus" role="status"></p>
+          </details>
+
+          <div class="toggle-row"><div><strong>Permitir substituição automática</strong><small>Somente no modo automático, com voz secundária compatível e autorizada.</small></div><input type="checkbox" class="switch" id="voiceFallback"></div>
+            </section>
+          </div>
+          <div id="voicePanelMic" role="tabpanel" aria-labelledby="voiceTabMic" class="voice-grid" hidden>
+            <section class="voice-card" aria-labelledby="voiceInputHeading">
+              <h3 id="voiceInputHeading">Entrada de áudio</h3>
+              <div class="toggle-row"><div><strong>Ativar microfone</strong><small>Somente gravação iniciada por você; sem escuta contínua.</small></div><input type="checkbox" class="switch" id="voiceMicEnabled" checked></div>
+          <label for="voiceMic">Dispositivo de entrada</label>
+          <select id="voiceMic"><option value="">Padrão do Windows</option></select>
+          <label for="voiceWhisperModel">Modelo de reconhecimento (Faster Whisper)</label>
+          <select id="voiceWhisperModel"><option value="configured">Modelo configurado</option></select>
+          <label for="voiceRecognitionLanguage">Idioma de reconhecimento</label>
+          <select id="voiceRecognitionLanguage"><option value="pt">Português brasileiro</option><option value="ja">Japonês</option><option value="auto">Detectar idioma automaticamente</option></select>
+          <div class="toggle-row"><div><strong>Pressionar para falar</strong><small>Segure para gravar e solte para transcrever. Desativado: clique para iniciar e parar.</small></div><input type="checkbox" class="switch" id="voicePushToTalk" checked></div>
+          <div class="toggle-row"><div><strong>Enviar transcrição automaticamente</strong></div><input type="checkbox" class="switch" id="voiceAutoSubmit"></div>
+          <div class="toggle-row"><div><strong>Guardar gravações</strong><small>Por padrão, gravações são descartadas após o ditado.</small></div><input type="checkbox" class="switch" id="voiceRetain"></div>
+            </section>
+            <section class="voice-card voice-lab" aria-labelledby="voiceTestHeading">
+              <h3 id="voiceTestHeading">Teste de reconhecimento</h3>
+              <p>Grave uma frase ou envie um arquivo de áudio de até 16 MiB e 60 segundos.</p>
+              <div class="inline-actions"><button type="button" class="btn btn-primary btn-sm" id="voiceTestRecognition">Gravar teste</button><button type="button" class="btn btn-secondary btn-sm" id="voiceTestCancel" hidden>Cancelar</button></div>
+              <label for="voiceTestFile">Arquivo de áudio</label>
+              <input type="file" id="voiceTestFile" accept=".wav,.mp3,.ogg,.webm,.m4a,.flac,.aac,.mp4">
+              <button type="button" class="btn btn-secondary btn-sm" id="voiceTestUpload" disabled>Transcrever arquivo</button>
+              <div class="voice-result" id="voiceTestResult" role="status">A transcrição aparece aqui.</div>
+            </section>
+          </div>
+          <div id="voicePanelInstall" role="tabpanel" aria-labelledby="voiceTabInstall" class="voice-grid" hidden>
+            <section class="voice-card voice-wide">
+              <div class="voice-card-heading">
+                <div><h3>Componentes locais</h3><p>Instale os motores e modelos usados pela Victorique.</p></div>
+                <div class="voice-install-actions">
+                  <button type="button" id="voiceInstallEssentials" class="btn btn-primary btn-sm" hidden>Instalar essenciais</button>
+                  <button type="button" id="voiceCheckDependencies" class="btn btn-secondary btn-sm">Verificar</button>
+                </div>
+              </div>
+              <div id="voiceInstallProgress" class="voice-progress" hidden>
+                <strong id="voiceInstallMessage" role="status"></strong>
+                <progress id="voiceInstallBar" max="100"></progress>
+                <span id="voiceInstallBytes"></span>
+              </div>
+              <div id="voiceInstallComponents" class="voice-components"></div>
+            </section>
+            <details class="voice-card voice-wide"><summary>Diagnóstico dos componentes</summary>
+              <div id="voiceDependencies">Verificando componentes…</div>
+            </details>
+            <details class="status-card" id="voicePaths"><summary>Localizar modelos e componentes</summary>
+            <label for="voiceOmniRuntime">Pasta dos executáveis OmniVoice</label><input id="voiceOmniRuntime" type="text">
+            <label for="voiceOmniModels">Pasta dos pesos OmniVoice</label><input id="voiceOmniModels" type="text">
+            <label for="voiceOmniCodec">Arquivo codec/tokenizer GGUF</label><input id="voiceOmniCodec" type="text">
+            <label for="voiceChatterPython">Python do ambiente Chatterbox</label><input id="voiceChatterPython" type="text">
+            <label for="voiceChatterModels">Pasta dos pesos Chatterbox</label><input id="voiceChatterModels" type="text">
+            <label for="voiceWhisperPath">Pasta do modelo Whisper</label><input id="voiceWhisperPath" type="text">
+            <button type="button" id="voiceApplyPaths">Salvar caminhos locais</button>
+          </details>
+          </div>
+          <div id="voicePanelAdvanced" role="tabpanel" aria-labelledby="voiceTabAdvanced" class="voice-grid" hidden>
+            <section class="voice-card voice-wide">
+              <h3>Desempenho e processamento</h3>
+              <label for="voiceOmniDevice">Dispositivo de processamento (OmniVoice)</label>
+          <select id="voiceOmniDevice"><option value="Auto">Automático · GPU quando disponível</option><option value="CPU">CPU</option><option value="Vulkan0">GPU · Vulkan0</option><option value="Vulkan1">GPU · Vulkan1</option></select>
+          <label for="voiceChatterDevice">Dispositivo de processamento (Chatterbox)</label>
+          <select id="voiceChatterDevice"><option value="cpu">CPU (instalado)</option><option value="auto">Automático</option><option value="cuda" disabled>CUDA (requer PyTorch com CUDA)</option></select>
+          <div class="toggle-row"><div><strong>Modo econômico</strong><small>Seleciona os pesos Q4_K_M; pode exigir download separado.</small></div><input type="checkbox" class="switch" id="voiceEconomy"></div>
+          <div class="toggle-row"><div><strong>Descarregar outros modelos de áudio inativos</strong><small>O OmniVoice permanece carregado durante o uso da voz. Outros motores podem ser descarregados após 60 segundos.</small></div><input type="checkbox" class="switch" id="voiceIdleUnload" checked></div>
+          <label for="voiceTimeout">Limite de síntese em segundos</label><input type="number" id="voiceTimeout" min="5" max="300" value="120">
+          <div class="status-card" id="voicePerformance">RAM, VRAM e tempos de geração: aguardando medições.</div>
+          <div class="toggle-row"><div><strong>Reutilizar prévias de voz</strong><small>Guarda localmente prévias reproduzíveis para acelerar testes repetidos.</small></div><input type="checkbox" class="switch" id="voiceCachePreviews"></div>
+          <button type="button" class="btn btn-secondary btn-sm" id="voiceClearCache">Limpar cache de voz</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="voiceSimulate">Simular fila de reprodução</button>
+              <small id="voiceSimulateResult" role="status"></small>
+            </section>
           </div>
         </section>
 
@@ -720,7 +960,7 @@
           </div>
           <div class="toggle-row">
             <div><strong>Falar em voz alta</strong><small>Lê as falas espontâneas com a voz do app.</small></div>
-            <input type="checkbox" class="switch" data-pref="life_voice">
+            <input type="checkbox" class="switch" id="lifeVoiceMirror" disabled title="Configure em Voz e reconhecimento">
           </div>
           <div class="field">
             <label for="prefQuietApps">Apps em que ela fica calada (quando estão na frente)</label>
@@ -873,6 +1113,7 @@
   <script src="/ui/vendor/katex/katex.min.js"></script>
   <script src="/ui/js/markdown.js"></script>
   <script src="/ui/js/thought.js"></script>
+  <script src="/ui/js/chat_metrics.js"></script>
   <script src="/ui/js/app.js"></script>
   <script src="/ui/js/library.js"></script>
 </body>

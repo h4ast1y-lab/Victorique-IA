@@ -391,6 +391,11 @@ class _CodexTurn:
             self.thread_id = _valid_thread(event.get("thread_id")) or self.thread_id
         elif kind == "turn.completed":
             self.completed = True
+            from app.models.events import TokenUsage
+            usage = event.get("usage") or {}
+            counts = TokenUsage.from_counts(usage.get("input_tokens"), usage.get("output_tokens"))
+            if counts is not None:
+                self._out(counts.event())
         elif kind == "turn.failed":
             message = (event.get("error") or {}).get("message") if isinstance(event.get("error"), dict) else None
             self.error = friendly_error(message or self.last_error or "o turno falhou")
@@ -466,6 +471,9 @@ class CodexBackend:
         personality_id: Optional[str],
         deep_thinking: bool = False,
         attachments: Optional[List[Dict[str, Any]]] = None,
+        managed_voice: bool = False,
+        conversation_language: str = "pt",
+        enable_rag: bool = True,
     ) -> AsyncGenerator[str, None]:
         """Yields SSE strings. The caller has already saved the user message."""
         yield sse_event({"type": "meta", "conversation_id": conversation_id, "backend": "codex"})
@@ -494,11 +502,27 @@ class CodexBackend:
         process: Any = None
         finished = False
         try:
+            from app.rag.retrieval import prompt_excerpts, retrieve
+
+            try:
+                found = await retrieve(
+                    user_message, project_id=project_id, conversation_id=conversation_id,
+                    include_library=enable_rag,
+                    focus=[item["id"] for item in files if item["kind"] == "document"],
+                )
+            except Exception as exc:
+                logger.warning("Índice de documentos indisponível: %s", exc)
+            else:
+                excerpts = prompt_excerpts(found)
+                if excerpts:
+                    attachments_note = "\n\n".join(filter(None, (attachments_note, excerpts)))
             thread_id = resume
             while True:
                 prompt = build_prompt(user_message, project_id, personality_id, history,
                                       deep_thinking, resumed=bool(thread_id),
                                       attachments_note=attachments_note)
+                if conversation_language == "ja":
+                    prompt = "Responda em japonês natural.\n\n" + prompt
                 cmd = build_command(prefix, workspace, thread_id, settings.codex_model, image_paths)
                 code: Optional[int] = None
                 stderr = ""
@@ -545,7 +569,7 @@ class CodexBackend:
                     conversation_store.set_codex_thread(conversation_id, turn.thread_id)
                 if not content.strip():
                     content = THOUGHT_ONLY_NOTE if turn.router.thought else NO_TEXT_FALLBACK
-                if settings.tts_enabled and settings.tts_speak_responses:
+                if not managed_voice and content != THOUGHT_ONLY_NOTE and settings.tts_enabled and settings.tts_speak_responses:
                     try:
                         from app.voice import tts_engine
                         if tts_engine.available:

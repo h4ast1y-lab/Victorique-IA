@@ -121,18 +121,31 @@ def test_memory_store_semantic_filtering():
         memory_store.delete_memory(m4["id"])
 
 
-def test_stt_upload_audio_endpoint():
+def test_stt_upload_audio_endpoint(monkeypatch):
+    from pathlib import Path
+    from app.voice import stt_engine
+
     client = TestClient(app)
-    # Envia um arquivo wav dummy para o endpoint
     wav_header = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00"
+    temporary = []
+
+    def transcribe(path, *, language, model_id, cancel):
+        audio = Path(path)
+        temporary.append(audio)
+        assert audio.read_bytes() == wav_header
+        assert (language, model_id) == ("ja", "configured")
+        return "こんにちは"
+
+    monkeypatch.setattr(type(stt_engine), "available", property(lambda _: True))
+    monkeypatch.setattr(stt_engine, "transcrever_arquivo", transcribe)
     response = client.post(
         "/api/stt/upload-audio",
-        files={"file": ("mic_recording.wav", io.BytesIO(wav_header), "audio/wav")}
+        files={"file": ("mic_recording.wav", io.BytesIO(wav_header), "audio/wav")},
+        data={"language": "ja", "model": "configured"},
     )
-    # Deve responder 200 (com no_speech ou ok)
     assert response.status_code == 200
-    data = response.json()
-    assert "status" in data
+    assert response.json() == {"status": "ok", "text": "こんにちは"}
+    assert temporary and not temporary[0].exists()
 
 
 @pytest.mark.asyncio
@@ -155,3 +168,13 @@ async def test_turbo_mode_auto_authorization(monkeypatch, tmp_path):
     assert res["status"] == "success"
     assert target.exists()
     assert target.read_text(encoding="utf-8") == "conteúdo gerado autonomamente no modo turbo"
+def test_local_history_budget_compacts_few_long_messages_and_keeps_current_request():
+    from app.core.context_builder import _compact_history
+
+    old = {"role": "user", "content": "Decisão sobre Vênus. " + "Outro tema. " * 1800}
+    current = {"role": "user", "content": "Qual foi a decisão sobre Vênus?"}
+    messages, summary = _compact_history([old, current], current["content"], 4096)
+    assert messages == [current]
+    assert "Vênus" in summary
+    short = [{"role": "user", "content": "Oi."}] * 30
+    assert _compact_history(short, "", 4096) == (short, "")

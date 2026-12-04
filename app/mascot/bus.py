@@ -18,6 +18,11 @@ class MascotBus:
     def attach(self, mascot: Any) -> None:
         with self._lock:
             self._mascot = mascot
+        try:
+            from app.voice.events import audio_events
+            mascot.post("audio", audio_events.snapshot())
+        except Exception:
+            pass
 
     def detach(self, mascot: Any = None) -> None:
         with self._lock:
@@ -49,6 +54,13 @@ class MascotBus:
             mascot.post("state", state)
         if expression or gesture:
             mascot.post("avatar", {"expression": expression, "gesture": gesture})
+        return True
+
+    def audio(self, state: Dict[str, Any]) -> bool:
+        mascot = self.mascot
+        if not mascot:
+            return False
+        mascot.post("audio", state)
         return True
 
     def say(self, event: Dict[str, Any]) -> bool:
@@ -85,8 +97,10 @@ class MascotBus:
         mascot = self.mascot
         if not mascot:
             return {"running": False, "active": False, "visible": False, "state": None}
+        brain = mascot.brain
+        state = brain.effective_state(brain.now) if hasattr(brain, "effective_state") else brain.app_state
         return {"running": True, "active": bool(mascot.enabled), "visible": self.visible,
-                "state": mascot.brain.app_state, "mode": mascot.brain.mode}
+                "state": state, "mode": brain.mode}
 
 
 mascot_bus = MascotBus()

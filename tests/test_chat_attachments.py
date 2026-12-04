@@ -45,7 +45,8 @@ def fake_claude(monkeypatch):
     calls = []
 
     async def fake_run_turn(conversation_id, user_message, project_id, personality_id,
-                            deep_thinking=False, attachments=None):
+                            deep_thinking=False, attachments=None, *, managed_voice=False,
+                            conversation_language="pt"):
         calls.append({"conversation_id": conversation_id, "message": user_message,
                       "attachments": attachments})
         yield 'data: {"type": "done", "content": "Vi."}\n\n'
@@ -155,7 +156,7 @@ def _rows(client, *uploads):
     return rows
 
 
-def test_claude_gets_image_blocks_and_document_previews(client):
+def test_claude_gets_image_blocks_and_document_metadata(client):
     big = _png(size=(3000, 1000))
     rows = _rows(client, ("foto.png", big, "image/png"),
                  ("caso.docx", _docx_bytes(), "application/octet-stream"))
@@ -168,12 +169,32 @@ def test_claude_gets_image_blocks_and_document_previews(client):
     assert max(shrunk.size) == attachments.MAX_IMAGE_SIDE
     text = content[-1]["text"]
     assert text.startswith("O que acha?") and "foto.png" in text
-    assert "caso.docx" in text and "O culpado é o mordomo." in text
+    assert "caso.docx" in text and "O culpado é o mordomo." not in text
     assert str(attachments.path_of(rows[1])) in text
 
     only_doc = build_user_content("", rows[1:])
-    assert isinstance(only_doc, str) and "O culpado é o mordomo." in only_doc
+    assert isinstance(only_doc, str) and "O culpado é o mordomo." not in only_doc
     assert build_user_content("oi", None) == "oi"
+
+
+async def test_retrieval_searches_past_the_attachment_opening_and_isolates_chats(client):
+    from app.memory.conversation_store import conversation_store
+    from app.rag.retrieval import retrieve
+
+    raw = ("Um capítulo inicial sobre jardinagem e plantas. " * 125
+           + "\nO catalisador de cobalto eleva o rendimento para 93%.")
+    row, = _rows(client, ("experimento.txt", raw.encode("utf-8"), "text/plain"))
+    conv = conversation_store.create_conversation(title="Pesquisa")
+    other = conversation_store.create_conversation(title="Outra pesquisa")
+    attachments.bind([row["id"]], conv["id"])
+    found = await retrieve("Qual o rendimento do catalisador?", conversation_id=conv["id"], include_library=False)
+    assert any("93%" in item["excerpt"] for item in found["excerpts"])
+    assert (await retrieve("catalisador", conversation_id=other["id"], include_library=False))["excerpts"] == []
+    batch = await retrieve("", document="experimento.txt", conversation_id=conv["id"], include_library=False)
+    assert batch["next_offset"] is not None
+    following = await retrieve("", document="experimento.txt", conversation_id=conv["id"], include_library=False,
+                               offset=batch["next_offset"])
+    assert following["excerpts"]
 
 
 @pytest.mark.asyncio

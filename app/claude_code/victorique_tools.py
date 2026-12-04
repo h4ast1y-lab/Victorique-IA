@@ -21,7 +21,7 @@ from app.memory.memory_store import memory_store
 from app.spotify import tools as spotify_tools
 from app.spotify.control import SpotifyError
 from app.tools import file_tools, office, organizer
-from app.rag.vector_store import vector_store
+from app.rag.retrieval import prompt_excerpts, retrieve
 
 logger = logging.getLogger("claude_code.victorique_tools")
 
@@ -120,7 +120,6 @@ CREATE_SCHEMA = {
     },
     "required": ["path"],
 }
-DOCUMENT_TOP_K = 4
 
 
 def _content(text: str) -> Dict[str, Any]:
@@ -141,25 +140,21 @@ async def buscar_memorias(args: Dict[str, Any], project_id: Optional[str]) -> Di
     return _content(context or "Nenhuma memória salva sobre isso.")
 
 
-async def buscar_documentos(args: Dict[str, Any], project_id: Optional[str]) -> Dict[str, Any]:
-    query = _query(args)
-    if not query:
-        return _content("Informe o que procurar nos documentos.")
+async def buscar_documentos(args: Dict[str, Any], project_id: Optional[str],
+                           conversation_id: Optional[str] = None) -> Dict[str, Any]:
     try:
-        chunks = await vector_store.search(query=query, project_id=project_id, top_k=DOCUMENT_TOP_K)
-    except Exception as exc:  # DB error etc. (no Ollama -> keyword search, no error)
-        logger.warning("buscar_documentos falhou: %s", exc)
-        return _content(
-            "Busca nos documentos indisponível agora (erro ao ler o índice). "
-            "Diga isso ao usuário em vez de inventar o conteúdo."
+        found = await retrieve(
+            _query(args), project_id=project_id, conversation_id=conversation_id,
+            document=args.get("documento"), page=args.get("pagina") or None,
+            offset=args.get("offset") or 0,
         )
-    if not chunks:
-        return _content("Nenhum trecho relevante encontrado nos documentos indexados.")
-    parts = [
-        f"--- {ch['document_title']}, página {ch['page']}:\n{ch['content']}" for ch in chunks
-    ]
-    parts.append("Cite documento e página ao usar estes trechos; não invente o que não está aqui.")
-    return _content("\n".join(parts))
+    except Exception as exc:
+        logger.warning("buscar_documentos falhou: %s", exc)
+        return _failure("Busca nos documentos indisponível agora. Falha ao ler o índice.")
+    result = prompt_excerpts(found) or "Nenhum trecho encontrado. Tente palavras-chave mais específicas."
+    if found["next_offset"] is not None:
+        result += f"\nPróximo offset com os mesmos filtros: {found['next_offset']}."
+    return _content(result)
 
 
 async def _organize(func, *args) -> Dict[str, Any]:
@@ -235,7 +230,7 @@ async def mandar_para_reserva(args: Dict[str, Any]) -> Dict[str, Any]:
     return await _organize(organizer.send_to_reserve, args.get("paths") or [], str(args.get("descricao") or ""))
 
 
-def create_victorique_server(project_id: Optional[str]):
+def create_victorique_server(project_id: Optional[str], conversation_id: Optional[str] = None):
     """One server per turn, bound to the conversation's project."""
 
     @tool(
@@ -248,11 +243,19 @@ def create_victorique_server(project_id: Optional[str]):
 
     @tool(
         "buscar_documentos",
-        "Busca trechos nos documentos que o usuário indexou na Victorique (PDFs, textos).",
-        QUERY_SCHEMA,
+        "Busca pequenos trechos em documentos e anexos do chat. Refine palavras-chave se faltar evidência. "
+        "Para ler em partes, use o nome do documento com consulta vazia e avance por 'offset'.",
+        {
+            "type": "object",
+            "properties": {
+                "consulta": {"type": "string"}, "documento": {"type": "string"},
+                "pagina": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0},
+            },
+            "required": ["consulta"],
+        },
     )
     async def _documentos(args):
-        return await buscar_documentos(args, project_id)
+        return await buscar_documentos(args, project_id, conversation_id)
 
     @tool(
         "mover_arquivos",

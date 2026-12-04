@@ -103,6 +103,7 @@ def restart_local_ollama():
     if not current:
         env = os.environ.copy()
         env.setdefault("OLLAMA_HOST", url.netloc)
+        env.setdefault("OLLAMA_MAX_LOADED_MODELS", "1")
         subprocess.Popen(
             [executable, "serve"], env=env, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
@@ -131,17 +132,32 @@ def ensure_ollama_running():
     except Exception:
         pass
 
+    url = urlsplit(ollama_url())
+    host = url.hostname
+    if host != "localhost":
+        try:
+            if not ipaddress.ip_address(host or "").is_loopback:
+                return False
+        except ValueError:
+            return False
+    port = url.port or (443 if url.scheme == "https" else 80)
+    bind_host = f"[{host}]" if ":" in host else host
     ollama_path = ollama_executable()
     if ollama_path:
         print("Iniciando serviço local do Ollama em segundo plano...")
         subprocess.Popen(
             [str(ollama_path), "serve"],
+            env=dict(os.environ, OLLAMA_HOST=f"{bind_host}:{port}",
+                     OLLAMA_MAX_LOADED_MODELS=os.environ.get("OLLAMA_MAX_LOADED_MODELS", "1")),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         )
-        time.sleep(3)
-        return True
+        if wait_for_backend(f"{ollama_url()}/api/version", timeout=12.0):
+            print("[OK] Ollama em execução.")
+            return True
+        print("[AVISO] Ollama ainda não respondeu ao iniciar.")
+        return False
 
     print("[AVISO] Executável do Ollama não encontrado.")
     print("        O chat local não funcionará até iniciar o Ollama manualmente.")
@@ -163,7 +179,8 @@ def wait_for_backend(url: str, timeout: float = 12.0) -> bool:
             if r.status_code == 200:
                 return True
         except Exception:
-            time.sleep(0.3)
+            pass
+        time.sleep(0.3)
     return False
 
 
@@ -224,20 +241,20 @@ def main():
     use_browser = "--browser" in args or headless
 
     backend = saved_backend()
-    use_ollama = backend == "ollama" and "--no-ollama" not in args
-    if os.environ.get("VICTORIQUE_RESTART_LOCAL_SERVERS") == "1" and "--no-ollama" not in args:
+    start_ollama = "--no-ollama" not in args
+    from app.config import settings
+    app_url = f"http://{settings.host}:{settings.port}"
+    backend_thread = threading.Thread(target=run_backend, daemon=True)
+    if os.environ.get("VICTORIQUE_RESTART_LOCAL_SERVERS") == "1" and start_ollama:
         try:
             restart_local_ollama()
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             sys.exit(f"Erro ao reiniciar o Ollama: {exc}")
-    elif use_ollama:
-        ensure_ollama_running()
-
-    from app.config import settings
-    app_url = f"http://{settings.host}:{settings.port}"
-
-    backend_thread = threading.Thread(target=run_backend, daemon=True)
-    backend_thread.start()
+        backend_thread.start()
+    else:
+        backend_thread.start()
+        if start_ollama:
+            ensure_ollama_running()
 
     print(f"Aguardando servidor local em {app_url}...")
     if not wait_for_backend(f"{app_url}/api/ping", timeout=30.0):
@@ -249,7 +266,7 @@ def main():
     # Vê a música tocando no Spotify para ela comentar (app/spotify).
     from app.spotify.watcher import spotify_watcher
     spotify_watcher.start()
-    if use_ollama:
+    if start_ollama and backend == "ollama":
         check_configured_model()
 
     if headless:

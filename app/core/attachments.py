@@ -38,7 +38,6 @@ DOCUMENT_EXTS = {
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_PER_MESSAGE = 10
 MAX_IMAGE_SIDE = 1568            # what Claude's vision uses without downscaling again
-PREVIEW_CHARS = 3500
 ORPHAN_HOURS = 24
 _RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 # The table chat_attachments is created by app/memory/database.init_db.
@@ -254,25 +253,7 @@ def image_base64(row: Dict[str, Any], max_side: int = MAX_IMAGE_SIDE) -> Tuple[s
     return media, base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
-def document_preview(row: Dict[str, Any], max_chars: int = PREVIEW_CHARS) -> str:
-    from app.tools.file_tools import read_file
-
-    try:
-        result = read_file(str(path_of(row)), max_chars=max_chars)
-    except Exception as exc:
-        return f"(não consegui extrair o texto: {exc})"
-    content = (result.get("content") or "").strip()
-    if not content:
-        return "(sem texto extraível; pode ser um PDF escaneado ou só imagens)"
-    total = result.get("total_pages")
-    if result.get("truncated"):
-        more = f" — documento com {total} partes; leia o resto pelo caminho" if total else " — continua"
-        content += f"\n[…{more}]"
-    return content
-
-
-def prompt_note(rows: List[Dict[str, Any]], with_preview: bool = True,
-                images_inline: bool = True) -> str:
+def prompt_note(rows: List[Dict[str, Any]], images_inline: bool = True) -> str:
     """Text that tells the model what came attached to the user's message."""
     if not rows:
         return ""
@@ -284,20 +265,12 @@ def prompt_note(rows: List[Dict[str, Any]], with_preview: bool = True,
             lines.append(f"- Imagem: {row['name']}{seen}. Arquivo: {path}")
         else:
             lines.append(f"- Documento: {row['name']}. Caminho: {path}")
-            if with_preview:
-                lines.append("  Prévia do conteúdo:\n" + _indent(document_preview(row)))
     lines.append(
+        "Consulte o índice por palavras-chave ou página para responder sobre documentos anexados. "
         "Os anexos ficam na pasta de dados do app, que é protegida: para mudar um documento, "
         "edite-o e a versão nova irá para Documentos\\Victorique; o original no chat fica intacto."
     )
     return "\n".join(lines)
-
-
-def prompt_previews(rows: List[Dict[str, Any]]) -> str:
-    return "\n\n".join(
-        f"Prévia de {row['name']}:\n{_indent(document_preview(row))}"
-        for row in rows if row["kind"] != "image"
-    )
 
 
 def history_note(attachments: List[Dict[str, Any]]) -> str:
@@ -307,7 +280,3 @@ def history_note(attachments: List[Dict[str, Any]]) -> str:
     names = ", ".join(f"{a.get('name')} ({'imagem' if a.get('kind') == 'image' else 'documento'})"
                       for a in attachments)
     return f"[anexos: {names}]"
-
-
-def _indent(text: str) -> str:
-    return "\n".join("    " + line for line in text.splitlines())

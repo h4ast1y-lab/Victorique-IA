@@ -62,6 +62,7 @@
     root.dataset.fontSize = prefs.font_size || 'medium';
     root.dataset.responseFont = prefs.response_font || 'sans';
     const deep = !!prefs.deep_thinking;
+    $('miniReasoningLevel').value = prefs.reasoning_level || 'medium';
     $('btnMiniThink').setAttribute('aria-pressed', String(deep));
     $('btnMiniThink').classList.toggle('on', deep);
     $('miniInput').placeholder = `Fale com ${profile ? profile.name : 'a Victorique'}`;
@@ -89,9 +90,13 @@
     } else {
       const body = document.createElement('div');
       body.className = 'msg-body';
-      if (reasoning) body.appendChild(createThoughtBox(true, { text: reasoning, seconds: reasoningSeconds }).el);
       bubble.innerHTML = md(content || '');
       body.appendChild(bubble);
+      if (reasoning) {
+        const panel = createThoughtPanel(body, bubble);
+        panel.hidden = false;
+        panel.appendChild(createThoughtBox(true, { text: reasoning, seconds: reasoningSeconds }).el);
+      }
       msg.appendChild(body);
     }
     $('miniMessages').appendChild(msg);
@@ -149,6 +154,8 @@
     msg.classList.add('streaming');
     const body = msg.querySelector('.msg-body');
     const bubble = msg.querySelector('.message-bubble');
+    const thoughtPanel = createThoughtPanel(body, bubble);
+    const observeTokens = window.ChatMetrics.tokens(body);
     bubble.innerHTML = `<span class="thinking">${PIPE_SVG}${window.escapeHtml(profile ? profile.name : 'Victorique')} está pensando…</span>`;
 
     setBusy(true);
@@ -169,6 +176,7 @@
           personality_id: profile ? profile.id : undefined,
           enable_rag: prefs.enable_rag !== false,
           deep_thinking: !!prefs.deep_thinking,
+          reasoning_level: prefs.reasoning_level || 'medium',
         }),
       });
       if (!response.ok) {
@@ -200,26 +208,36 @@
           if (!lines.length) continue;
           let data;
           try { data = JSON.parse(lines.join('\n')); } catch (_) { continue; }
+          observeTokens(data);
 
           if (data.type === 'reasoning') {
             if (data.voice) {
               if (!thoughtBox) {
                 thoughtBox = createThoughtBox(true, { live: true });
-                body.insertBefore(thoughtBox.el, bubble);
+                thoughtPanel.appendChild(thoughtBox.el);
+                thoughtPanel.hidden = false;
+                thoughtPanel.open = true;
                 if (bubble.querySelector('.thinking')) bubble.innerHTML = '';
               }
               thoughtBox.append(data.content || '');
-            } else if (prefs.show_reasoning !== false) {
+            } else if (prefs.show_reasoning !== false || data.deep) {
               if (!reasoningBox) {
                 reasoningBox = createThoughtBox(false);
-                body.insertBefore(reasoningBox.el, bubble);
+                thoughtPanel.appendChild(reasoningBox.el);
+                thoughtPanel.hidden = false;
               }
               reasoningBox.append(data.content || '');
             }
             scrollDown();
-          } else if (data.type === 'tool_call') {
+          } else if (data.type === 'tool_call' || data.type === 'tool_result') {
             if (thoughtBox) thoughtBox.setLive(false);
-            $('miniStatus').textContent = `Usando ${data.tool || 'uma ferramenta'}…`;
+            if (prefs.show_tool_events !== false) {
+              const line = document.createElement('div');
+              line.className = 'tool-event';
+              line.textContent = `${data.tool || 'Ferramenta'} · ${data.status || 'executando'}`;
+              thoughtPanel.appendChild(line);
+              thoughtPanel.hidden = false;
+            }
           } else if (data.type === 'authorization_required') {
             $('miniAuth').hidden = false;
           } else if (data.type === 'avatar') {
@@ -307,6 +325,9 @@
       savePrefs({ deep_thinking: !prefs.deep_thinking });
       applyAppearance();
     });
+    $('miniReasoningLevel').addEventListener('change', () => {
+      savePrefs({ reasoning_level: $('miniReasoningLevel').value });
+    });
     $('btnMiniNew').addEventListener('click', () => {
       if (busy) return;
       conversationId = '';
@@ -346,5 +367,16 @@
   }
 
   bind();
+  async function refreshMiniVoice() {
+    try {
+      const state = await api('/api/voice/activity');
+      window.ChatMetrics.voice($('miniVoiceActivity'), state);
+    } catch (_) {
+      window.ChatMetrics.voice($('miniVoiceActivity'), {});
+    } finally {
+      setTimeout(refreshMiniVoice, 400);
+    }
+  }
+  refreshMiniVoice();
   refresh().then(() => $('miniInput').focus());
 })();

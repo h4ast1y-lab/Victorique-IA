@@ -1,17 +1,20 @@
 import asyncio
 import atexit
+from contextlib import aclosing
+from dataclasses import replace
 import json
 import logging
 import os
 import re
 import uuid
 from pathlib import Path
+from threading import Event
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse, FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from app.config import settings, DATA_DIR, DOCS_DIR, BASE_DIR, VALID_BACKENDS
 from app.memory.database import init_db, get_connection, get_setting, saved_backend
@@ -20,13 +23,14 @@ from app.memory.memory_store import memory_store
 from app.memory.project_store import project_store
 from app.core.personality import personality_manager
 from app.core import preferences
-from app.core.avatar_protocol import avatar_manifest
+from app.core.avatar_protocol import EXPRESSIONS, avatar_manifest
 from app.core import avatar_photo
 from app.core import attachments as chat_attachments
 from app.core.sse import sse_event
 from app.core.assistant import assistant_engine
 from app.core.backup import create_backup, list_backups, backup_path, restore_backup
 from app.models.ollama_client import ollama_client
+from app.models.api_client import ApiConfiguration, api_client
 from app.models.llama_cpp_client import llama_cpp_client
 from app.models.llama_cpp_server_client import llama_cpp_server
 from app.rag.vector_store import vector_store
@@ -42,10 +46,27 @@ from app.library import activity as library_activity, sections as library_sectio
 from app.library import presence as library_presence_mod
 from app.library import editing as library_editing
 from app.voice import tts_engine, stt_engine
+from app.voice.runtime import AudioError
+from app.voice.translation import LocalTranslationProvider
+from app.voice.provider import SpeechOptions
+from app.voice.resources import scheduler
+from app.voice.recording import recordings, devices
+from app.voice.cache import AudioCache
+from app.voice.events import audio_events
+from app.voice.speech_text import strip_private_blocks, streaming_boundary
+from app.voice.chat_lead import ChatLead
+from app.core.deep_thinking import THOUGHT_ONLY_NOTE
+from app.voice.profiles import (
+    Identity, ENGINES, EMOTIONS, CHATTERBOX_PRESETS,
+    prepare_import, import_authorized_reference, reference_path,
+)
+from app.voice.profiles import OMNIVOICE_PROFILE_ID
+from app.voice.install import COMPONENTS, voice_installation
 
 # Initialize database schema on startup
 init_db()
 preferences.apply_to_settings()
+from app.voice.settings import audio_settings, VoiceSettings, diagnostics as audio_diagnostics, simulate_queue, download_official_omni_asset
 try:
     library_sections.apply_authorization()  # each Biblioteca section is an authorized folder
 except Exception:
@@ -53,6 +74,18 @@ except Exception:
 
 
 app = FastAPI(title=settings.app_name, version=settings.version)
+
+@app.on_event("startup")
+async def preload_voice():
+    from threading import Thread
+    def warm_voice():
+        # Let llama-server finish reserving VRAM before choosing the voice device.
+        while llama_cpp_server.status()["starting"]:
+            if tts_engine.stop_idle.wait(.25):
+                return
+        tts_engine.preload_omnivoice()
+
+    Thread(target=warm_voice, daemon=True, name="omnivoice-preload").start()
 
 CSP = (
     "default-src 'self'; "
@@ -146,6 +179,9 @@ class ChatRequest(BaseModel):
     personality_id: Optional[str] = None
     enable_rag: bool = True
     deep_thinking: bool = False
+    reasoning_level: Literal["light", "medium", "high", "maximum"] = "medium"
+    conversation_language: Literal["pt", "ja"] | None = None
+    voice: Optional[dict] = None
 
 class ConversationCreate(BaseModel):
     title: Optional[str] = "Nova Conversa"
@@ -213,18 +249,52 @@ class SettingsUpdate(BaseModel):
     default_backend: Optional[str] = None
 
 
+class SpeechSelection(BaseModel):
+    language: Literal["pt", "ja"] = "pt"
+    route: Literal["auto", "omnivoice", "chatterbox", "disabled"] = "auto"
+    allow_fallback: bool = False
+    emotion: str = "auto"
+    volume: float = Field(default=1, ge=0, le=1)
+    output_device: int | None = Field(default=None, ge=0)
+    timeout: float = Field(default=120, ge=5, le=300)
+    interrupt: bool = True
+    profile_id: str | None = Field(default=None, max_length=64)
+    fallback_profile_id: str | None = Field(default=None, max_length=64)
+    intensity: float = Field(default=1, ge=0, le=1)
+    refinement_steps: Literal[4, 8, 16, 32] | None = None
+    exaggeration: float | None = Field(default=None, ge=0, le=2)
+    cfg_weight: float | None = Field(default=None, ge=0, le=1)
+
+    def snapshot(self, backend, model):
+        values = self.model_dump()
+        persisted = audio_settings.current
+        for name in ("language", "route", "profile_id", "fallback_profile_id", "allow_fallback",
+                     "volume", "output_device", "interrupt", "timeout", "intensity", "exaggeration", "cfg_weight"):
+            if name not in self.model_fields_set:
+                values[name] = getattr(persisted, name)
+        if values["refinement_steps"] is None:
+            values["refinement_steps"] = audio_settings.current.refinement
+        return SpeechOptions(**values, backend=backend, model=model)
+
+
 class TTSSpeakRequest(BaseModel):
-    text: str = Field(min_length=1)
+    text: str = Field(min_length=1, max_length=24000)
     async_: Optional[bool] = False
+    voice: SpeechSelection = Field(default_factory=SpeechSelection)
+    response_id: str | None = None
+    spontaneous: bool = False
 
 
 class STTListenRequest(BaseModel):
     timeout: Optional[float] = 5.0
     phrase_time_limit: Optional[float] = 15.0
+    language: Literal["auto", "pt", "ja", "en"] | None = None
 
 
 class STTTranscribeRequest(BaseModel):
     file_path: str
+    language: Literal["auto", "pt", "ja", "en"] | None = None
+    model: str | None = None
 
 
 class LlamaCppLoadRequest(BaseModel):
@@ -258,27 +328,33 @@ def _current_backend() -> str:
 
 LLAMA_MODES = ("llama-cpp", "llama-cpp-server")
 
-# O run.bat inicia o modelo em segundo plano em qualquer modo salvo.
-if settings.llama_cpp_auto_start and (
-    os.environ.get("VICTORIQUE_RESTART_LOCAL_SERVERS") == "1" or _current_backend() in LLAMA_MODES
-):
+# O llama-server carrega o GGUF ao iniciar. O Ollama serve separadamente.
+if settings.llama_cpp_auto_start and _current_backend() in LLAMA_MODES:
     llama_cpp_server.start_in_background(wait_seconds=180)
 # Encerra o llama-server iniciado por este app ao sair (libera a VRAM).
 atexit.register(llama_cpp_server.stop)
 
 
-async def _follow_mode_change(previous: str, backend: str) -> None:
-    """Turns the local server off when leaving llama.cpp mode and on when entering it.
+async def _prepare_local_models(backend: str, *, force_stop_server: bool = False) -> None:
+    """Called under the inference scheduler, before loading the selected engine."""
+    use_library = backend == "llama-cpp-library" or (
+        backend == "llama-cpp" and llama_cpp_client.available
+    )
+    if backend not in LLAMA_MODES or use_library:
+        if force_stop_server or llama_cpp_server.resident:
+            await asyncio.to_thread(llama_cpp_server.stop)
+    if not use_library and llama_cpp_client.available:
+        await asyncio.to_thread(llama_cpp_client.unload)
+    if backend != "ollama":
+        await ollama_client.unload_chat_models()
 
-    So every time that mode is switched on it gets a fresh server, with no
-    request left over from before, and the model does not hold the memory
-    while another mode is in use.
-    """
+
+async def _follow_mode_change(previous: str, backend: str) -> None:
     was_local = previous in LLAMA_MODES
     is_local = backend in LLAMA_MODES
-    if was_local and not is_local:
-        await asyncio.to_thread(llama_cpp_server.stop)
-    elif is_local and not was_local and settings.llama_cpp_auto_start:
+    await _prepare_local_models(backend, force_stop_server=was_local and not is_local)
+    if (is_local and settings.llama_cpp_auto_start and not was_local
+            and not (backend == "llama-cpp" and llama_cpp_client.available)):
         llama_cpp_server.start_in_background(wait_seconds=180)
 
 
@@ -315,6 +391,10 @@ async def health_check():
     elif backend == "codex":
         from app.codex import backend as codex_module
         backend_ok = codex_module.find_codex() is not None
+    elif backend == "api":
+        provider = api_client.public()
+        backend_ok = provider["configured"]
+        active = provider["model"]
     else:
         backend_ok = bool(ollama_ok)
     return {
@@ -340,6 +420,23 @@ async def list_models():
     models = await ollama_client.list_models()
     return {"models": models, "active_default": _current_model()}
 
+
+@app.get("/api/model-provider")
+async def get_model_provider():
+    return await asyncio.to_thread(api_client.public)
+
+
+@app.put("/api/model-provider")
+async def save_model_provider(request: Request):
+    try:
+        config = ApiConfiguration.model_validate(await request.json())
+        async with scheduler.inference_async("model_switch"):
+            return await asyncio.to_thread(api_client.save, config)
+    except ValueError as exc:
+        raise HTTPException(422, "Confira a URL HTTPS ou local, o identificador do modelo e a chave de API.") from exc
+    except OSError as exc:
+        raise HTTPException(500, "Não consegui salvar a configuração protegida neste computador.") from exc
+
 @app.get("/api/settings")
 async def get_settings():
     return {
@@ -363,9 +460,14 @@ async def update_settings(req: SettingsUpdate):
         backend = req.default_backend.strip().lower()
         if backend not in VALID_BACKENDS:
             raise HTTPException(status_code=400, detail="Modo inválido.")
-        previous = _current_backend()
-        _set_setting("default_backend", backend)
-        await _follow_mode_change(previous, backend)
+        async with scheduler.inference_async("model_switch"):
+            previous = _current_backend()
+            if backend != previous:
+                try:
+                    await _follow_mode_change(previous, backend)
+                except RuntimeError as exc:
+                    raise HTTPException(503, str(exc)) from exc
+                _set_setting("default_backend", backend)
     return {
         "status": "updated",
         "default_model": _current_model(),
@@ -381,6 +483,9 @@ async def get_preferences():
 @app.post("/api/preferences")
 async def update_preferences(changes: Dict[str, Any]):
     try:
+        if "max_context_tokens" in changes:
+            async with scheduler.inference_async("model_switch"):
+                return await asyncio.to_thread(preferences.update, changes)
         return preferences.update(changes)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -428,43 +533,335 @@ async def codex_status():
 # ----------------- Voz (TTS / STT) -----------------
 @app.get("/api/tts/status")
 async def tts_status():
-    return tts_engine.status()
+    result = tts_engine.status()
+    result["configured"] = audio_settings.configured(audio_settings.current)
+    result["available"] = result["enabled"] and result["configured"]
+    result["demo_available"] = (DATA_DIR / "voice/victorique.wav").is_file()
+    return result
 
 
 @app.post("/api/tts/speak")
 async def tts_speak(req: TTSSpeakRequest):
     if not settings.tts_enabled:
         raise HTTPException(status_code=400, detail="TTS está desativado.")
+    if req.spontaneous and not settings.tts_spontaneous_enabled:
+        raise HTTPException(400, "A fala espontânea permanece desativada.")
     if not tts_engine.available:
         raise HTTPException(
             status_code=503,
-            detail="TTS não disponível (pyttsx3/SAPI5 não instalado ou falhou ao iniciar).",
+            detail="Motor TTS local indisponível. Consulte /api/tts/status.",
         )
-    if req.async_:
-        tts_engine.speak_async(req.text)
-        return {"status": "speaking_async"}
-    ok = await asyncio.to_thread(tts_engine.speak, req.text)
-    if not ok:
-        raise HTTPException(status_code=500, detail="Falha ao sintetizar fala.")
-    return {"status": "spoken"}
+    try:
+        options = req.voice.snapshot(_current_backend(), _current_model())
+        future = tts_engine.speak_async(req.text, options, req.response_id)
+        if req.async_:
+            return {"status": "speaking_async"}
+        await asyncio.wrap_future(future)
+        return {"status": "spoken"}
+    except AudioError as exc:
+        raise HTTPException(503, exc.detail()) from exc
+
+
+@app.post("/api/tts/cancel")
+async def tts_cancel():
+    tts_engine.queue.stop()
+    return {"status": "cancelled"}
+
+
+@app.post("/api/tts/control/{action}")
+async def tts_control(action: Literal["pause", "resume", "stop", "replay", "clear"]):
+    queue = tts_engine.queue
+    try:
+        if action == "pause":
+            queue.paused.set()
+        elif action == "resume":
+            queue.paused.clear()
+        elif action == "replay":
+            if not settings.tts_enabled:
+                raise AudioError("disabled", "TTS está desativado.")
+            queue.replay()
+        elif action == "clear":
+            queue.clear()
+        else:
+            queue.stop()
+    except AudioError as exc:
+        raise HTTPException(409, exc.detail()) from exc
+    return {"status": action}
+
+
+class AudioSettingsRequest(BaseModel):
+    settings: VoiceSettings
+    activate: bool = False
+
+
+@app.get("/api/voice/settings")
+async def get_audio_settings():
+    return await asyncio.to_thread(audio_settings.get)
+
+
+@app.post("/api/voice/settings")
+async def save_audio_settings(req: AudioSettingsRequest):
+    try:
+        return await asyncio.to_thread(audio_settings.update, req.settings, activate=req.activate)
+    except AudioError as exc:
+        raise HTTPException(400, exc.detail()) from exc
+    except OSError as exc:
+        raise HTTPException(400, "Não foi possível salvar os caminhos/configurações locais.") from exc
+
+
+@app.get("/api/voice/diagnostics")
+async def voice_diagnostics():
+    return await asyncio.to_thread(audio_diagnostics)
+
+
+class VoiceInstallRequest(BaseModel):
+    component: str = Field(max_length=24)
+    authorized: bool = False
+
+
+@app.get("/api/voice/installation")
+async def voice_installation_status():
+    return voice_installation.get()
+
+
+@app.post("/api/voice/installation", status_code=202)
+async def voice_installation_start(req: VoiceInstallRequest):
+    if req.component not in COMPONENTS:
+        raise HTTPException(422, "Componente de voz desconhecido.")
+    try:
+        return voice_installation.start(req.component, authorized=req.authorized)
+    except AudioError as exc:
+        raise HTTPException(409 if exc.code == "installation_busy" else 400, exc.detail()) from exc
+
+
+class OmniPreviewRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=500)
+    language: Literal["pt", "ja"] = "pt"
+
+
+@app.post("/api/voice/omnivoice/preview")
+def voice_omni_preview(req: OmniPreviewRequest):
+    current = audio_settings.current
+    profile_id = current.profile_id if current.route in {"omnivoice", "auto"} else None
+    options = replace(current.options(), route="omnivoice",
+                      language=req.language, profile_id=profile_id or OMNIVOICE_PROFILE_ID)
+    try:
+        wav = tts_engine.audio(req.text, options=options, preview=True)
+    except AudioError as exc:
+        raise HTTPException(503, exc.detail()) from exc
+    return Response(wav, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
+class AudioDownloadRequest(BaseModel):
+    asset: Literal["Q8_0", "Q4_K_M", "F32"]
+    authorized: bool = False
+
+
+@app.post("/api/voice/install-asset")
+async def install_audio_asset(req: AudioDownloadRequest):
+    try:
+        return await asyncio.to_thread(download_official_omni_asset, req.asset, authorized=req.authorized)
+    except AudioError as exc:
+        raise HTTPException(400, exc.detail()) from exc
+
+
+@app.post("/api/voice/simulate-queue")
+async def voice_queue_simulation():
+    return await asyncio.to_thread(simulate_queue)
+
+
+@app.get("/api/voice/resources")
+async def voice_resources():
+    return await asyncio.to_thread(scheduler.status)
+
+
+@app.get("/api/voice/activity")
+async def voice_activity(after: int | None = None):
+    return audio_events.snapshot(after)
+
+
+@app.get("/api/voice/profiles")
+async def voice_profiles():
+    try:
+        return {"profiles": tts_engine.identity_store.public(), "models": ENGINES,
+                "emotions": EMOTIONS, "chatterbox_presets": CHATTERBOX_PRESETS}
+    except AudioError as exc:
+        raise HTTPException(503, exc.detail()) from exc
+
+
+@app.post("/api/voice/profiles")
+async def voice_save_profile(profile: Identity):
+    # Metadata only. This route does not read, import, or encode references.
+    try:
+        await asyncio.to_thread(tts_engine.identity_store.save, profile)
+        return {"id": profile.id, "status": "prepared"}
+    except AudioError as exc:
+        raise HTTPException(400, exc.detail()) from exc
+
+
+@app.delete("/api/voice/profiles/{profile_id}")
+async def voice_remove_profile(profile_id: str):
+    def remove():
+        store = tts_engine.identity_store
+        with audio_settings.lock, store.lock:
+            identity = store.all().get(profile_id)
+            if identity is None or identity.provider != "omnivoice" or profile_id == OMNIVOICE_PROFILE_ID:
+                return store.remove_omnivoice(profile_id)
+            current = audio_settings.current
+            changes = {}
+            if current.profile_id == profile_id:
+                changes["profile_id"] = OMNIVOICE_PROFILE_ID if current.route in {"auto", "omnivoice"} else None
+            if current.fallback_profile_id == profile_id:
+                changes["fallback_profile_id"] = None
+            if changes:
+                updated = current.model_copy(update=changes)
+                if updated.enabled and not audio_settings.configured(updated):
+                    updated = updated.model_copy(update={"enabled": False, "spontaneous": False})
+                audio_settings.update(updated)
+            store.remove_omnivoice(profile_id)
+
+    try:
+        await asyncio.to_thread(remove)
+    except AudioError as exc:
+        raise HTTPException(404 if exc.code == "profile_missing" else 400, exc.detail()) from exc
+    return {"status": "removed"}
+
+
+class ReferencePlanRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=1024)
+    provider: Literal["omnivoice", "chatterbox"]
+    transcript: str | None = Field(default=None, max_length=4000)
+    authorized: bool = False
+
+
+@app.post("/api/voice/profiles/prepare-import")
+async def voice_prepare_reference(req: ReferencePlanRequest):
+    try:
+        plan = prepare_import(req.path, req.provider, req.transcript, req.authorized)
+        return {"status": "prepared", "destination": plan.destination}
+    except AudioError as exc:
+        raise HTTPException(400, exc.detail()) from exc
+
+
+class ReferenceImportRequest(ReferencePlanRequest):
+    confirmed: bool = False
+
+
+@app.post("/api/voice/profiles/import-reference")
+async def voice_import_reference(req: ReferenceImportRequest, request: Request):
+    # A future explicit user action only; no import on setup, diagnostics or activation.
+    if settings.tts_enabled or not req.authorized or not req.confirmed:
+        raise HTTPException(400, "Desative a síntese e confirme a autorização antes de importar.")
+    try:
+        plan = prepare_import(req.path, req.provider, req.transcript, req.authorized)
+        result = await asyncio.to_thread(import_authorized_reference, plan, DATA_DIR/"voice"/"references",
+                                         confirm=req.confirmed)
+    except AudioError as exc:
+        raise HTTPException(400, exc.detail()) from exc
+    except Exception as exc:
+        raise HTTPException(400, "Não foi possível importar o arquivo de voz autorizado.") from exc
+    transcript = result.transcript
+    transcription_error = None
+    if not transcript:
+        try:
+            transcript = await _transcribe_profile_reference(request, result.audio)
+        except HTTPException as exc:
+            transcription_error = exc.detail
+    return {"status": "imported", "destination": result.audio,
+            "transcript": transcript, "transcription_error": transcription_error}
+
+
+@app.get("/api/voice/profiles/imported-references")
+def voice_imported_references():
+    root = DATA_DIR / "voice/references"
+    references = []
+    for entry in root.glob("*.wav"):
+        if re.fullmatch(r"[0-9a-f]{32}\.wav", entry.name):
+            try:
+                path = reference_path(root, entry.name, {".wav"})
+                references.append({"name": entry.name, "imported_at": path.stat().st_mtime})
+            except (AudioError, OSError):
+                continue
+    return {"references": sorted(references, key=lambda item: item["imported_at"], reverse=True)}
+
+
+class ReferenceTranscriptionRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    authorized: bool = False
+
+
+@app.post("/api/voice/profiles/transcribe-reference")
+async def voice_transcribe_reference(req: ReferenceTranscriptionRequest, request: Request):
+    if not req.authorized:
+        raise HTTPException(400, "Confirme a autorização de uso da referência.")
+    return {"transcript": await _transcribe_profile_reference(request, req.name)}
+
+
+async def _transcribe_profile_reference(request: Request, name: str):
+    try:
+        path = reference_path(DATA_DIR / "voice/references", name, {".wav"})
+    except (AudioError, ValueError, OSError) as exc:
+        raise HTTPException(400, "Selecione uma referência WAV importada.") from exc
+    try:
+        transcript = await _run_local_stt(
+            request, stt_engine.transcrever_arquivo, str(path), language="auto",
+            model_id=audio_settings.current.recognition_model,
+        )
+    except HTTPException as exc:
+        if isinstance(exc.detail, dict) and exc.detail.get("code") in {"whisper_unavailable", "unknown_model"}:
+            raise HTTPException(503, "Faster Whisper indisponível. Verifique a instalação em Configurações → Voz.") from exc
+        raise
+    if not transcript:
+        raise HTTPException(422, "Nenhuma fala reconhecida. Experimente outra amostra ou digite o texto ouvido.")
+    if len(transcript) > 4000:
+        raise HTTPException(422, "A transcrição passou de 4.000 caracteres. Use uma amostra mais curta.")
+    return transcript
+
+
+@app.post("/api/voice/cache/clear")
+async def voice_cache_clear():
+    return await asyncio.to_thread(AudioCache(DATA_DIR/"audio/cache").cleanup, True)
+
+
+class VoiceTranslationRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=12000)
+
+
+@app.post("/api/voice/translate-japanese")
+async def translate_voice_japanese(req: VoiceTranslationRequest):
+    provider = LocalTranslationProvider(_current_backend(), _current_model())
+    try:
+        async with asyncio.timeout(120):
+            return {"text": await provider.japanese(req.text), "language": "ja"}
+    except AudioError as exc:
+        raise HTTPException(503, exc.detail()) from exc
+    except TimeoutError as exc:
+        raise HTTPException(504, {"code": "timeout", "message": "Tempo de tradução excedido."}) from exc
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(503, {"code": "translation_failed", "message": "Falha na tradução local."}) from exc
 
 
 class VoiceLabRequest(BaseModel):
     text: str = Field(min_length=1, max_length=1200)
     language: Literal["pt", "ja"] = "pt"
     emotion: str = "normal"
+    voice: SpeechSelection | None = None
 
 
 @app.post("/api/tts/audio")
 def voice_lab_audio(req: VoiceLabRequest):
-    from fastapi.responses import Response
     if not settings.tts_enabled or not getattr(tts_engine, "audio", None) or not tts_engine.available:
         raise HTTPException(503, "O motor de voz está indisponível.")
     try:
-        wav = tts_engine.audio(req.text, req.language, req.emotion)
+        if req.voice is None:
+            wav = tts_engine.audio(req.text, req.language, req.emotion)
+        else:
+            wav = tts_engine.audio(req.text, options=req.voice.snapshot(_current_backend(), _current_model()))
+    except AudioError as exc:
+        raise HTTPException(503, exc.detail()) from exc
     except Exception:
         logging.getLogger("voice").exception("Falha ao gerar amostra")
-        raise HTTPException(503, "Falha ao gerar a voz. Consulte data/voice/service.log.")
+        raise HTTPException(503, "Falha ao gerar a voz local.")
     return Response(wav, media_type="audio/wav", headers={"Cache-Control":"no-store"})
 
 
@@ -481,26 +878,97 @@ async def stt_status():
     return stt_engine.status()
 
 
+@app.get("/api/stt/devices")
+async def stt_devices():
+    try:
+        choices = await asyncio.to_thread(devices)
+    except (ImportError, OSError, AudioError):
+        choices = []
+    return {"devices": choices, "models": list(stt_engine.whisper.models())}
+
+
+class RecordStart(BaseModel):
+    device: int | None = Field(default=None, ge=0)
+    language: Literal["pt", "ja", "auto"] = "pt"
+    model: str | None = None
+
+
+class RecordStop(BaseModel):
+    retain: bool = False
+
+
+@app.post("/api/stt/recording/start")
+async def recording_start(req: RecordStart):
+    if not settings.stt_enabled or not stt_engine.available:
+        raise HTTPException(503, "Whisper indisponível.")
+    if req.model and req.model not in stt_engine.whisper.models():
+        raise HTTPException(400, "Modelo Whisper não instalado.")
+    try:
+        session_id = await asyncio.to_thread(recordings.start, req.device, req.language, req.model)
+        return {"id": session_id, "status": "recording"}
+    except AudioError as exc:
+        raise HTTPException(409, exc.detail()) from exc
+
+
+@app.post("/api/stt/recording/{session_id}/stop")
+async def recording_stop(session_id: str, req: RecordStop, request: Request):
+    try:
+        data, rate, language, model = await asyncio.to_thread(recordings.take, session_id)
+    except AudioError as exc:
+        raise HTTPException(409, exc.detail()) from exc
+    if req.retain and data:
+        import wave
+        directory = DATA_DIR/"voice"/"recordings"
+        directory.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(directory/(uuid.uuid4().hex+".wav")), "wb") as output:
+            output.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+            output.writeframes(data)
+    text = await _run_local_stt(request, stt_engine.transcrever_pcm, data, rate, language, model)
+    return {"status": "ok" if text else "no_speech", "text": text or ""}
+
+
+@app.post("/api/stt/recording/{session_id}/cancel")
+async def recording_cancel(session_id: str):
+    await asyncio.to_thread(recordings.cancel, session_id)
+    return {"status": "cancelled"}
+
+
+async def _run_local_stt(request: Request, operation, *args, **kwargs):
+    cancel = Event()
+    task = asyncio.create_task(asyncio.to_thread(operation, *args, cancel=cancel, **kwargs))
+    try:
+        while not task.done():
+            await asyncio.wait({task}, timeout=0.2)
+            if not task.done() and await request.is_disconnected():
+                cancel.set()
+                await asyncio.wait({task})
+                break
+        return task.result()
+    except AudioError as exc:
+        raise HTTPException(409 if exc.code == "cancelled" else 503, exc.detail()) from exc
+    finally:
+        cancel.set()
+
+
 @app.post("/api/stt/listen")
-async def stt_listen(req: STTListenRequest):
+async def stt_listen(req: STTListenRequest, request: Request):
     if not settings.stt_enabled:
         raise HTTPException(status_code=400, detail="STT está desativado.")
     if not stt_engine.available:
         raise HTTPException(
             status_code=503,
-            detail="STT não disponível (SpeechRecognition não instalado).",
+            detail="Whisper local indisponível. Consulte Configurações → Voz.",
         )
     if not stt_engine.microphone_available:
         raise HTTPException(
             status_code=503,
             detail=(
-                "Microfone não disponível (PyAudio ausente). "
+                "Microfone local indisponível. "
                 "Use /api/stt/transcribe com um arquivo de áudio."
             ),
         )
-    # Listening blocks for seconds: in a thread, the chat and the UI keep going.
-    text = await asyncio.to_thread(
-        stt_engine.ouvir,
+    text = await _run_local_stt(
+        request, stt_engine.ouvir, language=req.language,
         timeout=req.timeout or 5.0,
         phrase_time_limit=req.phrase_time_limit or 15.0,
     )
@@ -510,13 +978,13 @@ async def stt_listen(req: STTListenRequest):
 
 
 @app.post("/api/stt/transcribe")
-async def stt_transcribe(req: STTTranscribeRequest):
+async def stt_transcribe(req: STTTranscribeRequest, request: Request):
     if not settings.stt_enabled:
         raise HTTPException(status_code=400, detail="STT está desativado.")
     if not stt_engine.available:
         raise HTTPException(
             status_code=503,
-            detail="STT não disponível (SpeechRecognition não instalado).",
+            detail="Whisper local indisponível. Consulte Configurações → Voz.",
         )
     # Same rule as every file tool: only authorized folders, never protected ones.
     from app.security.path_guard import path_guard
@@ -526,14 +994,17 @@ async def stt_transcribe(req: STTTranscribeRequest):
         raise HTTPException(status_code=403, detail=f"Arquivo de áudio não permitido: {e}")
     if not audio.is_file():
         raise HTTPException(status_code=400, detail="O caminho não é um arquivo de áudio.")
-    text = await asyncio.to_thread(stt_engine.transcrever_arquivo, str(audio))
+    text = await _run_local_stt(request, stt_engine.transcrever_arquivo, str(audio),
+                                language=req.language, model_id=req.model)
     if text is None:
         return {"status": "no_speech", "text": ""}
     return {"status": "ok", "text": text}
 
 
 @app.post("/api/stt/upload-audio")
-async def stt_upload_audio(file: UploadFile = File(...)):
+async def stt_upload_audio(request: Request, file: UploadFile = File(...),
+                           language: Literal["auto", "pt", "ja", "en"] | None = Form(None),
+                           model: str | None = Form(None)):
     """
     Recebe arquivo de áudio gravado diretamente pelo frontend (microfone do navegador/WebView2)
     e executa o reconhecimento de voz localmente.
@@ -543,15 +1014,18 @@ async def stt_upload_audio(file: UploadFile = File(...)):
     if not stt_engine.available:
         raise HTTPException(
             status_code=503,
-            detail="STT não disponível (SpeechRecognition não instalado).",
+            detail="Whisper local indisponível. Consulte Configurações → Voz.",
         )
     import tempfile
-    suffix = re.sub(r"[^A-Za-z0-9.]", "", Path(file.filename or "audio.wav").suffix)[:8] or ".wav"
-    max_bytes = settings.max_upload_mb * 1024 * 1024
+    suffix = Path(file.filename or "audio.wav").suffix.lower() or ".wav"
+    if suffix not in {".wav", ".mp3", ".ogg", ".webm", ".m4a", ".flac", ".aac", ".mp4"}:
+        raise HTTPException(400, "Formato de áudio inválido.")
+    max_mb = min(settings.max_upload_mb, 16)
+    max_bytes = max_mb * 1024 * 1024
     written = 0
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-        tmp_path = Path(tmp.name)
-        try:
+    with tempfile.TemporaryDirectory(prefix="victorique-audio-") as directory:
+        tmp_path = Path(directory) / ("audio" + suffix)
+        with tmp_path.open("wb") as tmp:
             while True:
                 chunk = await file.read(1024 * 1024)
                 if not chunk:
@@ -560,21 +1034,14 @@ async def stt_upload_audio(file: UploadFile = File(...)):
                 if written > max_bytes:
                     raise HTTPException(
                         status_code=413,
-                        detail=f"Áudio maior que o limite de {settings.max_upload_mb} MB.",
+                        detail=f"Áudio maior que o limite de {max_mb} MiB.",
                     )
                 tmp.write(chunk)
-        except HTTPException:
-            tmp.close()
-            tmp_path.unlink(missing_ok=True)
-            raise
-
-    try:
-        text = await asyncio.to_thread(stt_engine.transcrever_arquivo, str(tmp_path))
-        if text is None:
-            return {"status": "no_speech", "text": ""}
-        return {"status": "ok", "text": text}
-    finally:
-        tmp_path.unlink(missing_ok=True)
+        if not written:
+            raise HTTPException(400, "Gravação vazia.")
+        text = await _run_local_stt(request, stt_engine.transcrever_arquivo, str(tmp_path),
+                                    language=language, model_id=model)
+        return {"status": "ok" if text else "no_speech", "text": text or ""}
 
 
 # ----------------- llama.cpp (backend alternativo) -----------------
@@ -588,7 +1055,12 @@ async def llama_cpp_load(req: LlamaCppLoadRequest):
     # (Used to check settings.llama_cpp_enabled, a setting that never existed:
     # every call ended in a 500.) Loading takes long and blocks: in a thread.
     n_ctx = req.n_ctx or settings.llama_cpp_n_ctx
-    ok = await asyncio.to_thread(llama_cpp_client.load_model, req.model_path, n_ctx=n_ctx)
+    async with scheduler.inference_async("model_switch"):
+        try:
+            await _prepare_local_models("llama-cpp-library")
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        ok = await asyncio.to_thread(llama_cpp_client.load_model, req.model_path, n_ctx=n_ctx)
     if not ok:
         raise HTTPException(status_code=400, detail=llama_cpp_client._init_error or "Falha ao carregar modelo.")
     return {"status": "loaded", "model_path": req.model_path, "n_ctx": n_ctx}
@@ -601,18 +1073,17 @@ class LlamaCppServerStartRequest(BaseModel):
 
 @app.get("/api/llama-cpp-server/status")
 async def llama_cpp_server_status():
-    # Dispara o auto-start em segundo plano; o status informa "starting".
-    # The mode saved from the UI decides (settings.default_backend is only the
-    # env default, so the old check started the server in Claude Code mode).
-    if (not llama_cpp_server.available and settings.llama_cpp_auto_start
-            and _current_backend() in LLAMA_MODES):
-        llama_cpp_server.start_in_background(wait_seconds=180)
     return llama_cpp_server.status()
 
 
 @app.post("/api/llama-cpp-server/start")
 async def llama_cpp_server_start(req: LlamaCppServerStartRequest):
-    ok = await asyncio.to_thread(llama_cpp_server.start, req.wait_seconds or 60)
+    async with scheduler.inference_async("model_switch"):
+        try:
+            await _prepare_local_models("llama-cpp-server")
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        ok = await asyncio.to_thread(llama_cpp_server.start, req.wait_seconds or 60)
     if not ok:
         raise HTTPException(
             status_code=400, detail=llama_cpp_server._init_error or "Falha ao iniciar servidor."
@@ -622,7 +1093,8 @@ async def llama_cpp_server_start(req: LlamaCppServerStartRequest):
 
 @app.post("/api/llama-cpp-server/stop")
 async def llama_cpp_server_stop():
-    llama_cpp_server.stop()
+    async with scheduler.inference_async("model_switch"):
+        await asyncio.to_thread(llama_cpp_server.stop)
     return {"status": "stopped"}
 
 # ----------------- Chat (Streaming) -----------------
@@ -685,6 +1157,10 @@ async def discard_chat_attachment(att_id: str):
 
 @app.post("/api/chat")
 async def chat_endpoint(req: ChatRequest, request: Request):
+    try:
+        selection = SpeechSelection.model_validate(req.voice or {})
+    except ValidationError as exc:
+        raise HTTPException(422, "Configuração de voz inválida.") from exc
     if len(req.message) > settings.max_message_chars:
         raise HTTPException(status_code=413, detail="Mensagem longa demais.")
     if not req.message.strip() and not req.attachments:
@@ -727,7 +1203,22 @@ async def chat_endpoint(req: ChatRequest, request: Request):
     except chat_attachments.AttachmentError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    async def event_generator():
+    async def prepare_events(lead):
+        options = selection.snapshot(backend, model)
+        if settings.tts_enabled and options.interrupt:
+            tts_engine.queue.stop()
+        can_speak = settings.tts_enabled and settings.tts_speak_responses and options.route != "disabled"
+        ollama_released = None
+        handoff_after_reply = False
+        if can_speak and backend == "ollama" and ollama_client.local and tts_engine.can_share_ollama_gpu(options):
+            ollama_released = Event()
+            options = replace(options, ollama_released=ollama_released)
+        expression = "neutral"
+        speech = None
+        speech_complete = False
+        streamed_text = ""
+        spoken_until = 0
+        speech_id = uuid.uuid4().hex
         agen = assistant_engine.chat_stream(
             conversation_id=conv["id"],
             user_message=req.message,
@@ -737,21 +1228,98 @@ async def chat_endpoint(req: ChatRequest, request: Request):
             personality_id=req.personality_id,
             enable_rag=req.enable_rag,
             deep_thinking=req.deep_thinking,
+            reasoning_level=req.reasoning_level,
             attachments=files,
+            conversation_language=req.conversation_language or audio_settings.current.conversation_language,
+            managed_voice=True,
         )
         try:
-            async for chunk in agen:
-                if await request.is_disconnected():
-                    break
-                yield chunk
+            async with scheduler.inference_async("llm"), aclosing(agen):
+                await _prepare_local_models(backend)
+                async for chunk in agen:
+                    if await request.is_disconnected():
+                        break
+                    if not can_speak:
+                        yield chunk
+                        continue
+                    try:
+                        event = json.loads(chunk.removeprefix("data: ").strip())
+                    except (ValueError, TypeError):
+                        yield chunk
+                        continue
+                    if event.get("type") == "avatar" and event.get("expression") in EXPRESSIONS:
+                        expression = event["expression"]
+                    if event.get("type") in {"error", "authorization_required"}:
+                        can_speak = False
+                        if speech is not None:
+                            if event["type"] == "authorization_required":
+                                speech.finish()
+                                speech_complete = True
+                            else:
+                                speech.cancel()
+                        lead.release()
+                        yield chunk
+                        continue
+                    spoken = replace(options, emotion=expression) if options.emotion == "auto" else options
+                    try:
+                        if event.get("type") == "token":
+                            streamed_text = (streamed_text + event.get("content", "")).lstrip()
+                            while boundary := streaming_boundary(streamed_text[spoken_until:]):
+                                part = streamed_text[spoken_until:spoken_until + boundary]
+                                if speech is None:
+                                    speech = tts_engine.speak_stream(part, spoken, speech_id)
+                                    lead.start(getattr(speech, "future", None))
+                                else:
+                                    speech.append(part)
+                                spoken_until += boundary
+                        elif event.get("type") == "done" and not event.get("pending_action_id"):
+                            final = (event.get("content") or "").strip()
+                            if final and final != THOUGHT_ONLY_NOTE and event.get("message_id"):
+                                if speech is None:
+                                    audible = strip_private_blocks(final).strip()
+                                    if audible:
+                                        future = tts_engine.speak_async(audible, spoken, event["message_id"])
+                                        lead.start(future)
+                                        handoff_after_reply = True
+                                else:
+                                    remainder = (final[spoken_until:] if final.startswith(streamed_text[:spoken_until])
+                                                 else streamed_text[spoken_until:]).strip()
+                                    if remainder:
+                                        speech.append(remainder)
+                                    speech.finish()
+                                    speech_complete = True
+                                    handoff_after_reply = True
+                    except AudioError as exc:
+                        can_speak = False
+                        lead.release()
+                        yield sse_event({"type": "notice", "message": str(exc)})
+                    yield chunk
+                if ollama_released is not None and handoff_after_reply and can_speak:
+                    if await asyncio.to_thread(tts_engine.ollama_gpu_pressure):
+                        try:
+                            await asyncio.wait_for(ollama_client.unload_chat_models(), timeout=4)
+                            logging.getLogger("voice.omnivoice").info("Ollama liberado após a resposta para ceder VRAM à voz.")
+                        except (RuntimeError, TimeoutError):
+                            logging.getLogger("voice.omnivoice").warning("Ollama ainda não confirmou a liberação da VRAM.")
+                    ollama_released.set()
         except Exception as exc:  # engine offline etc.: tell the UI instead of cutting the stream
+            lead.release()
             logging.getLogger(__name__).exception("Falha na geração")
             message = f"Não consegui falar com o motor ({backend}): {exc}"
             yield sse_event({"type": "error", "message": message})
             yield sse_event({"type": "done", "conversation_id": conv["id"], "content": ""})
         finally:
-            # Closing the async generator closes the Ollama HTTP stream too.
-            await agen.aclose()
+            if ollama_released is not None:
+                ollama_released.set()
+            if speech is not None and not speech_complete:
+                speech.cancel()
+
+    async def event_generator():
+        options = selection.snapshot(backend, model)
+        lead = ChatLead(settings.tts_enabled and settings.tts_speak_responses and options.route != "disabled")
+        async with aclosing(lead.stream(prepare_events(lead))) as events:
+            async for chunk in events:
+                yield chunk
 
     return StreamingResponse(
         event_generator(),

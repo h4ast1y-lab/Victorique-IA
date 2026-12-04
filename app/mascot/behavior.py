@@ -138,6 +138,9 @@ class Brain:
         self.model_act = False
         self.walk_phase = 0.0
         self.app_state = "acordada"
+        self.audio_state = {}
+        self.audio_sequence = -1
+        self.audio_updated = 0.0
         self.expression = "neutral"
         self.expression_t0 = 0.0
         self.expression_until = 0.0
@@ -188,6 +191,24 @@ class Brain:
     def set_app_state(self, state: str) -> None:
         if state in APP_STATES:
             self.app_state = state
+
+    def set_audio_state(self, snapshot, now):
+        sequence = snapshot.get("sequence", -1)
+        if sequence <= self.audio_sequence:
+            return
+        self.audio_sequence = sequence
+        self.audio_state = dict(snapshot)
+        self.audio_updated = now
+
+    def effective_state(self, now):
+        state = self.audio_state
+        if state.get("listening"):
+            return "ouvindo"
+        if state.get("playing") and now-self.audio_updated < .30:
+            return "falando"
+        if state.get("transcribing") or state.get("translating"):
+            return "pensando"
+        return self.app_state if self.app_state != "falando" else "acordada"
 
     def set_expression(self, expression: str, now: float, hold: float = EXPRESSION_HOLD) -> None:
         if expression in EXPRESSIONS:
@@ -308,7 +329,7 @@ class Brain:
         if self.leaving:
             self._head_for_door(dt, now, world)
             return
-        state = self.app_state
+        state = self.effective_state(now)
         busy = busy or now < self.talk_until or state in BUSY_STATES
         if self.gesture and now - self.gesture_at > GESTURE_WAIT:
             self.gesture = None
@@ -896,12 +917,16 @@ class Brain:
         return Look("held", settle[i], facing)
 
     def _face(self, now: float) -> Look:
-        state = self.app_state
+        state = self.effective_state(now)
         expression = self.expression if now < self.expression_until else "neutral"
         blink = self.blinking(now)
-        if now < self.talk_until or state == "falando":
-            frames = (1, 2, 3, 4, 1, 4)
-            return Look("talk", frames[int(now / TALK_STEP) % len(frames)], self.facing)
+        if state == "falando":
+            mouth = max(0, min(2, int(self.audio_state.get("mouth", 0))))
+            # Closed-mouth gaps keep her current expression when possible.
+            if mouth or expression == "neutral":
+                from app.mascot.sprite import has_mouth_frames
+                if has_mouth_frames():
+                    return Look("talk", (0, 1, 2)[mouth], self.facing)
         if expression != "neutral":
             anim, frame, blink_frame = EXPRESSION_FRAMES[expression]
             intro = EXPRESSION_INTROS.get(expression)

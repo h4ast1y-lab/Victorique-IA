@@ -240,18 +240,22 @@ def test_sleeps_when_the_app_dozes_and_wakes_sleepy():
     assert {"stand_up", "wake"} <= seen
 
 
-def test_talking_moves_the_mouth():
+def test_talking_moves_the_mouth_during_actual_playback():
     clock = Clock()
     brain = Brain(random.Random(1))
     brain.place(FLOOR, clock.t)
     brain.set_app_state("falando")
-    frames = set()
-    for _ in range(30):
+    assert brain.look(clock.t).anim != "talk"
+    frames = []
+    for index, mouth in enumerate((0, 1, 2), start=1):
         clock.t += 0.05
+        brain.set_audio_state({"sequence": index, "playing": True, "mouth": mouth}, clock.t)
         look = brain.look(clock.t)
         assert look.anim == "talk"
-        frames.add(look.frame)
-    assert len(frames) >= 3
+        frames.append(look.frame)
+    assert frames == [0, 1, 2]
+    clock.t += .31
+    assert brain.look(clock.t).anim != "talk"
 
 
 def test_picked_up_she_dangles_then_falls_back_to_the_floor():

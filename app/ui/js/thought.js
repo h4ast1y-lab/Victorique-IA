@@ -27,6 +27,15 @@ function thoughtLabel(seconds) {
   return `Pensou por ${min} min${rest ? ` ${rest} s` : ''}`;
 }
 
+function createThoughtPanel(parent, answer) {
+  const panel = document.createElement('details');
+  panel.className = 'thought-panel';
+  panel.hidden = true;
+  panel.innerHTML = `<summary>${thoughtIcon('bulb')}<span>Pensamento profundo</span></summary>`;
+  parent.insertBefore(panel, answer);
+  return panel;
+}
+
 // voice=true: o pensamento dela (Pensamento profundo), sempre visível.
 // voice=false: o raciocínio interno do modelo, que a preferência pode ocultar.
 function createThoughtBox(voice, { live = false, text = '', seconds = null } = {}) {
@@ -64,8 +73,8 @@ function createThoughtBox(voice, { live = false, text = '', seconds = null } = {
     },
     setLabel(secs) {
       summary.innerHTML = voice
-        ? `${thoughtIcon('bulb')}<span>${thoughtEscape(thoughtLabel(secs))}</span>`
-        : `${thoughtIcon('sparkle')}<span>Raciocínio</span>`;
+        ? `${thoughtIcon('bulb')}<span>Reflexão da Victorique · ${thoughtEscape(thoughtLabel(secs))}</span>`
+        : `${thoughtIcon('sparkle')}<span>Raciocínio do modelo</span>`;
     },
     finish(secs) {
       box.setLive(false);

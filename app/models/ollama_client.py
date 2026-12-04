@@ -1,19 +1,32 @@
+import asyncio
+from contextlib import asynccontextmanager
+from ipaddress import ip_address
 import json
 import logging
 import time
 from typing import AsyncGenerator, Optional, List, Dict, Any
+from urllib.parse import urlsplit
 import httpx
 
 from app.config import settings
+from app.models.events import ReasoningDelta, TokenUsage
 
 logger = logging.getLogger("ollama_client")
 
 # Probes (health, model list) must answer fast: on Windows a refused connection
 # to 127.0.0.1 alone takes about 2 s, and the UI asks every 30 s.
 PROBE_TIMEOUT = httpx.Timeout(5.0, connect=2.0)
+# Windows may take just over 2 s to report a refused local connection.
+UNLOAD_TIMEOUT = httpx.Timeout(10.0, connect=4.0)
 # After a failed connection, probes and embeddings skip Ollama for a while
 # instead of paying that delay again on every message.
 DOWN_SECONDS = 20.0
+CHAT_KEEP_ALIVE = "45s"
+
+
+def _model_key(model: str) -> str:
+    model = model.lower()
+    return model if ":" in model.rsplit("/", 1)[-1] else f"{model}:latest"
 
 
 class OllamaClient:
@@ -21,6 +34,40 @@ class OllamaClient:
         self.base_url = (base_url or settings.ollama_base_url).rstrip("/")
         self.timeout = httpx.Timeout(120.0, connect=10.0)
         self._down_until = 0.0
+        host = urlsplit(self.base_url).hostname
+        try:
+            self.local = host == "localhost" or ip_address(host or "").is_loopback
+        except ValueError:
+            self.local = False
+        self._chat_models: set[str] = set()
+
+    async def unload_chat_models(self, *, keep: str | None = None) -> None:
+        """Release runners requested by Victorique and wait for /api/ps to confirm."""
+        targets = self._chat_models - ({_model_key(keep)} if keep else set())
+        if not targets:
+            return
+        try:
+            async with asyncio.timeout(15), httpx.AsyncClient(timeout=UNLOAD_TIMEOUT) as client:
+                for name in sorted(targets):
+                    response = await client.post(
+                        f"{self.base_url}/api/generate", json={"model": name, "keep_alive": 0}
+                    )
+                    if response.status_code != 404:
+                        response.raise_for_status()
+                while True:
+                    response = await client.get(f"{self.base_url}/api/ps")
+                    response.raise_for_status()
+                    running = {_model_key(model["name"]) for model in response.json().get("models", [])
+                               if model.get("name")}
+                    if not targets & running:
+                        break
+                    await asyncio.sleep(.2)
+        except httpx.ConnectError:
+            # The daemon may have already exited or been restarted.
+            pass
+        except (httpx.HTTPError, TimeoutError) as exc:
+            raise RuntimeError("O Ollama ainda não confirmou a liberação do modelo anterior.") from exc
+        self._chat_models.difference_update(targets)
 
     def _mark(self, reachable: bool) -> None:
         self._down_until = 0.0 if reachable else time.monotonic() + DOWN_SECONDS
@@ -80,6 +127,23 @@ class OllamaClient:
                         except json.JSONDecodeError:
                             continue
 
+    @asynccontextmanager
+    async def _chat_response(self, client, url, payload, model):
+        key = _model_key(model)
+        newly_tracked = self.local and key not in self._chat_models
+        if newly_tracked:
+            # An interrupted request may start loading before it sends headers.
+            self._chat_models.add(key)
+        try:
+            async with client.stream("POST", url, json=payload) as response:
+                if newly_tracked and response.status_code == 404:
+                    self._chat_models.discard(key)
+                yield response
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            if newly_tracked:
+                self._chat_models.discard(key)
+            raise
+
     async def chat_stream(
         self,
         messages: List[Dict[str, Any]],
@@ -90,7 +154,8 @@ class OllamaClient:
         max_tokens: Optional[int] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         tool_calls_out: Optional[List[Dict[str, Any]]] = None,
-    ) -> AsyncGenerator[str, None]:
+        include_usage: bool = False,
+    ):
         """
         Sends a conversation to Ollama and streams the response tokens in real-time.
         Closing this generator closes the HTTP connection, which makes Ollama stop
@@ -121,12 +186,17 @@ class OllamaClient:
             "stream": True,
             "options": options,
         }
+        if settings.ollama_thinking is not None:
+            payload["think"] = settings.ollama_thinking
         if tools:
             payload["tools"] = tools
+        if self.local:
+            await self.unload_chat_models(keep=model)
+            payload["keep_alive"] = CHAT_KEEP_ALIVE
 
         url = f"{self.base_url}/api/chat"
         async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=15.0)) as client:
-            async with client.stream("POST", url, json=payload) as response:
+            async with self._chat_response(client, url, payload, model) as response:
                 if response.status_code != 200:
                     err_body = await response.aread()
                     raise RuntimeError(f"Ollama error ({response.status_code}): {err_body.decode('utf-8', errors='ignore')}")
@@ -142,6 +212,9 @@ class OllamaClient:
                             msg = data.get("message") or {}
                             if not isinstance(msg, dict):
                                 continue
+                            thinking = msg.get("thinking")
+                            if include_usage and isinstance(thinking, str) and thinking:
+                                yield ReasoningDelta(thinking)
                             content = msg.get("content", "")
                             if content:
                                 yield content
@@ -170,6 +243,13 @@ class OllamaClient:
                                     })
 
                             if data.get("done", False):
+                                if include_usage and data.get("done_reason"):
+                                    from app.models.events import FinishReason
+                                    yield FinishReason(data["done_reason"])
+                                if include_usage:
+                                    usage = TokenUsage.from_counts(data.get("prompt_eval_count"), data.get("eval_count"))
+                                    if usage is not None:
+                                        yield usage
                                 break
                         except json.JSONDecodeError:
                             continue
@@ -183,6 +263,8 @@ class OllamaClient:
         model = model or settings.embedding_model
         url = f"{self.base_url}/api/embeddings"
         payload = {"model": model, "prompt": text}
+        if self.local:
+            payload["keep_alive"] = 0
 
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
