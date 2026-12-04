@@ -254,6 +254,24 @@ class OllamaClient:
                         except json.JSONDecodeError:
                             continue
 
+    async def generate_embeddings_batch(self, texts: list[str]) -> list[list[float]]:
+        if self.recently_down():
+            return []
+        payload = {"model": settings.embedding_model, "input": texts}
+        if self.local:
+            payload["keep_alive"] = 0
+        try:
+            async with httpx.AsyncClient(timeout=2.5) as client:
+                response = await client.post(f"{self.base_url}/api/embed", json=payload)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            self._mark(False)
+            return []
+        except httpx.RequestError:
+            return []
+        if not response.is_success:
+            return []
+        return response.json().get("embeddings") or []
+
     async def generate_embeddings(self, text: str, model: Optional[str] = None) -> List[float]:
         """
         Generates dense vector embeddings using local Ollama model.

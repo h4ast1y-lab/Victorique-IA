@@ -57,9 +57,9 @@ Claude Code, Codex, APIs externas e ferramentas de internet podem enviar conteú
 
 ## Documentos e histórico
 
-A área **Documentos** guarda arquivos e indexa trechos no banco local. Na conversa, a busca retorna trechos pequenos e permite novas consultas por palavras-chave e páginas. Anexos são vinculados à conversa. A busca lexical pode falhar quando a pergunta e o documento usam palavras muito diferentes, e uma revisão integral de um documento longo requer percorrer seus trechos.
+A área **Documentos** guarda arquivos e indexa trechos no banco local. Na conversa, a busca retorna trechos pequenos e permite novas consultas por palavras-chave e páginas. Anexos são vinculados à conversa. A busca combina palavras-chave e similaridade semântica quando o documento tem embeddings disponíveis. Anexos curtos também podem receber embeddings em lote. Se o motor de embeddings estiver indisponível, a busca por palavras-chave continua disponível. Uma revisão integral de um arquivo longo percorre seus trechos em lotes.
 
-As conversas completas permanecem salvas. Nos modos locais, o histórico enviado ao modelo é reduzido conforme um orçamento aproximado de tokens. Pensamento profundo e intensidade podem ser escolhidos no chat. A implementação e o controle de raciocínio variam conforme o motor.
+As conversas completas permanecem salvas. Nos modos locais, o histórico enviado ao modelo é reduzido conforme um orçamento aproximado de tokens. Pensamento profundo e intensidade podem ser escolhidos no chat. A implementação e o controle de raciocínio variam conforme o motor. Editar uma mensagem ou regenerar uma resposta abre uma variação com o histórico anterior e os anexos do turno. Em **Configurações**, a pesquisa automática na web pode ser habilitada nos modos local e API compatível. Ela envia a pergunta factual ao serviço de busca e apresenta links das fontes.
 
 ## Voz e reconhecimento
 

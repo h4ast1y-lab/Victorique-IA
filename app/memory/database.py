@@ -80,6 +80,8 @@ COLUMN_MIGRATIONS = [
     ("conversations", "codex_thread_id", "TEXT"),
     # Images/documents sent with a user message (public metadata, no disk path).
     ("messages", "attachments_json", "TEXT"),
+    ("messages", "turn_json", "TEXT"),
+    ("chat_document_chunks", "embedding_json", "TEXT"),
 ]
 
 

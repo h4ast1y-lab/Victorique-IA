@@ -10,11 +10,20 @@ from app.core.personality import personality_manager
 from app.memory.memory_store import memory_store
 from app.memory.project_store import project_store
 from app.rag.retrieval import prompt_excerpts, retrieve
+from app.tools.catalog import normalize
 
 
 logger = logging.getLogger(__name__)
 
 TOOL_TRACE_NOTE_CHARS = 2000
+_DECISIONS = re.compile(
+    r"\b(?:combinamos|decidimos|decidi|decisao|prefiro|preferencia|requisito|"
+    r"obrigatorio|nao pode|nao deve|deve sempre|a partir de agora|acordo|pendente|prazo)\b"
+)
+
+
+def _history_words(text):
+    return set(re.findall(r"\w{4,}", normalize(text)))
 
 
 def _tokens(text):
@@ -42,19 +51,19 @@ def _compact_history(messages, query, context):
     while kept and kept[-1]["role"] == "assistant":
         kept.pop()
     omitted = older[:len(older) - len(kept)]
-    keys = set(re.findall(r"\w{4,}", query.casefold()))
+    keys = _history_words(query)
     candidates = []
     for index, item in enumerate(omitted):
         sentences = re.split(r"(?<=[.!?])\s+|\n+", item["content"])
         ranked = sorted(
             (s.strip() for s in sentences if s.strip()),
-            key=lambda s: len(keys.intersection(re.findall(r"\w{4,}", s.casefold()))),
+            key=lambda s: 2 * len(keys & _history_words(s)) + bool(_DECISIONS.search(normalize(s))),
             reverse=True,
         )
         if ranked:
             snippet = " ".join(ranked[:2])
             snippet = snippet[:255].rsplit(" ", 1)[0] + "…" if len(snippet) > 255 else snippet
-            score = len(keys.intersection(re.findall(r"\w{4,}", snippet.casefold())))
+            score = 2 * len(keys & _history_words(snippet)) + 2 * bool(_DECISIONS.search(normalize(snippet)))
             who = "User" if item["role"] == "user" else "Assistant"
             candidates.append((score, index, f"- {who}: {snippet}"))
     selected = []
@@ -196,7 +205,8 @@ class ContextBuilder:
         return {
             "system_prompt": full_system_prompt,
             "messages": formatted_messages,
-            "sources": sources
+            "sources": sources,
+            "history_compacted": bool(summary)
         }
 
 

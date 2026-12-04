@@ -18,6 +18,7 @@ from app.tools.catalog import DISCOVER, DISCOVERY_SCHEMA
 
 
 _SHORT_DESCRIPTIONS = {
+    "search_history": "Find short excerpts in this chat history. Use when an earlier detail is missing.",
     "search_documents": "Search indexed text. Empty query + document reads sequentially. Repeat with next_offset. Cite file and page.",
     "list_directory": "List a directory.",
     "read_file": "Read file text or matching passages. Word ¶n identifies paragraphs.",
@@ -151,6 +152,13 @@ class ToolRegistry:
                 "page": {"type": "integer", "minimum": 1},
                 "offset": {"type": "integer", "minimum": 0},
             }, required=["query"]),
+        ))
+        self.register(ToolDefinition(
+            name="search_history",
+            description="Find earlier messages in this conversation when details are missing.",
+            category=ActionCategory.FREE,
+            func=None,
+            parameters=_schema({"query": {"type": "string"}}, required=["query"]),
         ))
         # Category 1: Free (acesso livre para leitura e exploração no computador)
         self.register(ToolDefinition(
@@ -522,6 +530,15 @@ class ToolRegistry:
             params = self._normalize_params(tool, params)
         except ValueError as e:
             return {"status": "error", "error": str(e)}
+
+        if name == "search_history":
+            import asyncio
+            from app.memory.conversation_store import conversation_store
+            conversation_id = (context or {}).get("conversation_id")
+            if not conversation_id:
+                return {"status": "error", "error": "Busca disponível somente na conversa atual."}
+            excerpts = await asyncio.to_thread(conversation_store.search_history, conversation_id, params["query"])
+            return {"status": "success", "result": {"excerpts": excerpts}}
 
         if name == "search_documents":
             scope = context or {}

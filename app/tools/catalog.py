@@ -57,6 +57,22 @@ def normalize(text):
     return "".join(c for c in unicodedata.normalize("NFKD", text.casefold()) if not unicodedata.combining(c))
 
 
+def factual_web_query(text):
+    """Bias automatic lookup toward named entities, current facts and explicit research."""
+    clean = normalize(text).strip()
+    if not clean or len(clean) > 500 or "\n" in clean or re.search(r"https?://|[a-z]:[\\/]", clean):
+        return False
+    if re.search(PATTERNS["documents"], clean) or re.search(r"\b(meu|minha|meus|minhas|senha|token|cpf)\b", clean):
+        return False
+    return bool(re.search(
+        r"^(?:quem (?:foi|e|sao|era)|quando (?:nasceu|morreu|surgiu|ocorreu|terminou|comecou|foi)|"
+        r"onde (?:fica|nasceu|ocorreu)|qual (?:e )?a (?:capital|populacao)|"
+        r"where is|who (?:is|was|were)|pesquis\w*|busque na web|procure na internet)"
+        r"\b|\b(?:ultimas noticias|cotacao|previsao do tempo|atualmente|hoje em dia|cite fontes|com fontes|dados atualizados|"
+        r"qual (?:e )?o (?:preco|valor)|latest news|current price)\b", clean,
+    ))
+
+
 def select(query, names, *, documents=False, previous=()):
     query = normalize(query).strip()
     document_task = documents or bool(re.search(PATTERNS["documents"], query))

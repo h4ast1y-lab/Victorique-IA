@@ -38,8 +38,9 @@
   }
 
   function voice(element, state) {
-    const label = state.generating && state.playing ? 'Gerando e reproduzindo voz' :
-      state.generating ? 'Gerando voz' : state.paused ? 'Voz pausada' :
+    const device = state.device?.startsWith('Vulkan') ? ' na GPU' : state.device === 'CPU' ? ' na CPU' : '';
+    const label = state.generating && state.playing ? 'Gerando voz' + device + ' e reproduzindo' :
+      state.generating ? 'Gerando voz' + device : state.paused ? 'Voz pausada' :
         state.playing ? 'Reproduzindo voz' : state.queued ? 'Voz aguardando a próxima etapa' : '';
     element.hidden = !label;
     element.querySelector('progress').hidden = !state.generating;

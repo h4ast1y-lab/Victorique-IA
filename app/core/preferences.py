@@ -32,6 +32,7 @@ SCHEMA: Dict[str, tuple] = {
     "max_output_tokens": ("int", settings.max_output_tokens, (256, 16384)),
     "max_history_messages": ("int", settings.max_history_messages, (2, 100)),
     "enable_rag": ("bool", True, None),
+    "auto_web": ("bool", False, None),
     "claude_code_model": ("model", settings.claude_code_model, 80),
     "codex_model": ("model", settings.codex_model, 80),
     # Pensamento Profundo: she thinks out loud, in her voice, before answering.

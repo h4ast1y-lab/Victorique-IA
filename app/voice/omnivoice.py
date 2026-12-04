@@ -132,6 +132,8 @@ class OmniVoiceProvider:
         self.active_device = None
         self.token = None
         self.initialization_seconds = None
+        self.warming = False
+        self.warmed = False
         self.registered = OrderedDict()
         self.active_steps = None
         self.request_steps = False
@@ -187,6 +189,8 @@ class OmniVoiceProvider:
             "published_weights_mb": size,
             "running": server_running or cli_running,
             "model_state": model_state,
+            "warming": self.warming and server_running,
+            "model_warmed": self.warmed and server_running,
             "model_persistent": server,
             "capabilities": {"persistent_server": server, "pcm_stream": server,
                              "cli": cli, "wav_line_stream": cli, "languages": list(LANGUAGES)},
@@ -315,10 +319,12 @@ class OmniVoiceProvider:
         raise AudioError("startup_failed", "O servidor OmniVoice não carregou o modelo e o codec.")
 
     @contextmanager
-    def _stream(self, text, profile, cancel, response_format, seed):
+    def _stream(self, text, profile, cancel, response_format, seed, *, gpu_only=False):
         steps = profile.refinement_steps or self.steps
         def chunks():
             self._start(cancel, steps)
+            if gpu_only and not (self.active_device or "").startswith("Vulkan"):
+                return
             for attempt in range(2):
                 received = False
                 try:
@@ -330,13 +336,15 @@ class OmniVoiceProvider:
                             for chunk in response.iter_bytes():
                                 received = True
                                 yield chunk
+                    if received:
+                        self.warmed = True
                     return
                 except (httpx.HTTPError, AudioError) as exc:
                     check_cancel(cancel)
                     retryable = (isinstance(exc, httpx.RequestError) or
                                  isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500 or
                                  isinstance(exc, AudioError) and exc.code == "registration_failed")
-                    if attempt or received or not retryable or not (self.active_device or "").startswith("Vulkan"):
+                    if gpu_only or attempt or received or not retryable or not (self.active_device or "").startswith("Vulkan"):
                         if isinstance(exc, AudioError):
                             raise
                         raise AudioError("inference_failed", "Falha no servidor OmniVoice.") from exc
@@ -349,6 +357,18 @@ class OmniVoiceProvider:
             yield iterator
         finally:
             iterator.close()
+
+    def warm(self, profile, cancel):
+        if self.warmed or not (self.active_device or "").startswith("Vulkan"):
+            return
+        text = {"pt": "Uma breve pausa.", "ja": "ひと休み。", "en": "A brief pause."}.get(profile.language, "A brief pause.")
+        self.warming = True
+        try:
+            with self._stream(text, profile, cancel, "pcm", 42, gpu_only=True) as chunks:
+                for _ in chunks:
+                    check_cancel(cancel)
+        finally:
+            self.warming = False
 
     def _speech_payload(self, text, profile, cancel, response_format, seed, steps):
         payload = {"input": text, "language": LANGUAGES[profile.language], "response_format": response_format}
@@ -563,6 +583,7 @@ class OmniVoiceProvider:
         if process is not None:
             process.close()
         self.url = self.active_device = None
+        self.warmed = False
         self.active_steps = None
         self.token = None
         self.registered.clear()

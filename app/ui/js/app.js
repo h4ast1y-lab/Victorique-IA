@@ -1170,7 +1170,9 @@ async function refreshVoiceStatus() {
   const omni = tts.providers.find(provider => provider.engine === 'omnivoice.cpp');
   const omniState = omni?.model_state;
   const omniLabel = !omniAvailable ? 'Instalação necessária' :
-    omniState === 'ready' ? 'Carregado e pronto' :
+    omni?.warming ? 'Aquecendo na GPU' :
+    omni?.model_warmed ? 'Aquecido' :
+    omniState === 'ready' ? 'Carregado · aguardando primeira síntese' :
       omniState === 'loading' ? 'Carregando modelo' :
         omniState === 'cli_running' ? 'CLI carregando ou gerando' :
           'Instalado · modelo descarregado';
@@ -2154,11 +2156,15 @@ async function switchConversation(convId) {
     messagesList.innerHTML = '';
     setEmptyState(false);
 
+    let userMessageId = '';
+    const unfinished = data.messages.at(-1);
     data.messages.forEach(m => {
+      if (m.role === 'user') userMessageId = m.id;
       if (m.role === 'user' || m.role === 'assistant') {
         renderMessage(m.role, m.content, m.sources, {
           reasoning: m.reasoning, reasoningSeconds: m.reasoning_seconds, attachments: m.attachments,
-          toolTrace: m.tool_trace,
+          toolTrace: m.tool_trace, userMessageId,
+          unfinished: m.role === 'user' && m.id === unfinished?.id,
         });
       }
     });
@@ -2173,15 +2179,31 @@ async function switchConversation(convId) {
 }
 
 // ----------------- Messaging & Streaming -----------------
-async function sendMessage() {
+let replayingTurn = false;
+
+async function replayTurn(messageId, replacement) {
+  if (!messageId || !currentConversationId || isGenerating || replayingTurn) return;
+  replayingTurn = true;
+  try {
+    const replay = await api(`/api/conversations/${currentConversationId}/fork-turn/${messageId}`, { method: 'POST' });
+    await switchConversation(replay.conversation_id);
+    await sendMessage({ ...replay, message: replacement ?? replay.message });
+  } catch (err) {
+    toast(`Falha ao repetir a mensagem: ${err.message}`, 'error');
+  } finally {
+    replayingTurn = false;
+  }
+}
+
+async function sendMessage(replay = null) {
   await audioConfigUpdates;
-  const text = chatInput.value.trim();
-  if (isGenerating) return;
-  if (pendingAttachments.some(a => a.status === 'uploading')) {
+  if (isGenerating || (replayingTurn && !replay)) return;
+  const text = (replay ? replay.message : chatInput.value).trim();
+  if (!replay && pendingAttachments.some(a => a.status === 'uploading')) {
     toast('Espere os anexos terminarem de subir.');
     return;
   }
-  const sentAttachments = pendingAttachments.filter(a => a.status === 'ready');
+  const sentAttachments = replay ? replay.attachments : pendingAttachments.filter(a => a.status === 'ready');
   if (!text && !sentAttachments.length) return;
 
   if (!currentConversationId) {
@@ -2202,13 +2224,15 @@ async function sendMessage() {
     }
   }
 
-  chatInput.value = '';
-  autoGrow();
+  if (!replay) {
+    chatInput.value = '';
+    autoGrow();
+    pendingAttachments = [];
+    renderAttachTray();
+  }
   setEmptyState(false);
-  pendingAttachments = [];
-  renderAttachTray();
 
-  renderMessage('user', text, null, {
+  const userMsgEl = renderMessage('user', text, null, {
     attachments: sentAttachments.map(a => ({ id: a.id, name: a.name, kind: a.kind, size: a.size, url: a.url })),
   });
   const assistantMsgEl = renderMessage('assistant', '');
@@ -2243,27 +2267,36 @@ async function sendMessage() {
   let reasoningBox = null;  // raciocínio interno do modelo
   let thoughtBox = null;    // Pensamento profundo, na voz dela
   let aborted = false;
-  const deepThinking = !!prefs.deep_thinking;
+  const phase = document.createElement('div');
+  phase.className = 'chat-turn-metrics';
+  phase.setAttribute('role', 'status');
+  phase.textContent = 'Preparando resposta…';
+  body.insertBefore(phase, body.querySelector('.msg-actions'));
+  const turnBody = {
+    model: currentBackend === 'ollama' ? selectedModel || undefined : undefined,
+    backend: currentBackend || undefined,
+    project_id: currentProjectId,
+    personality_id: currentPersonalityId,
+    enable_rag: prefs.enable_rag !== false,
+    deep_thinking: !!prefs.deep_thinking,
+    reasoning_level: prefs.reasoning_level || 'medium',
+    conversation_language: $('voiceConversationLanguage').value,
+    voice: voiceSelection(),
+    auto_web: prefs.auto_web === true,
+    ...replay?.turn,
+    conversation_id: currentConversationId,
+    message: text,
+    attachments: sentAttachments.map(a => a.id),
+  };
+  let failed = false;
+  let completed = false;
 
   try {
     const response = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: activeAbortController.signal,
-      body: JSON.stringify({
-        conversation_id: currentConversationId,
-        message: text,
-        attachments: sentAttachments.map(a => a.id),
-        model: currentBackend === 'ollama' ? selectedModel || undefined : undefined,
-        backend: currentBackend || undefined,
-        project_id: currentProjectId,
-        personality_id: currentPersonalityId,
-        enable_rag: prefs.enable_rag !== false,
-        deep_thinking: deepThinking,
-        reasoning_level: prefs.reasoning_level || 'medium',
-        conversation_language: $('voiceConversationLanguage').value,
-        voice: voiceSelection(),
-      })
+      body: JSON.stringify(turnBody)
     });
 
     if (!response.ok) {
@@ -2299,7 +2332,18 @@ async function sendMessage() {
         }
         observeTokens(data);
 
-        if (data.type === 'meta') {
+        if (data.type === 'user_message') {
+          userMsgEl.dataset.userMessageId = data.message_id;
+          assistantMsgEl.dataset.userMessageId = data.message_id;
+          bindMessageActions(userMsgEl, () => text);
+        } else if (data.type === 'phase') {
+          phase.textContent = ({
+            preparing: 'Preparando resposta…',
+            loading_model: 'Carregando modelo…',
+            searching: 'Pesquisando na web…',
+            generating: 'Aguardando o modelo…',
+          })[data.phase] || '';
+        } else if (data.type === 'meta') {
           if (data.conversation_id) currentConversationId = data.conversation_id;
         } else if (data.type === 'sources') {
           renderCitations(citationsContainer, data.data || []);
@@ -2337,6 +2381,7 @@ async function sendMessage() {
           );
           checkPendingAuthorizations(true);
         } else if (data.type === 'reasoning') {
+          phase.textContent = 'Raciocinando…';
           // Never part of the answer. data.voice = her own thought (Pensamento
           // profundo), shown like DeepSeek; otherwise the model's internal one.
           if (data.voice) {
@@ -2366,18 +2411,21 @@ async function sendMessage() {
           if (data.expression) assistantMsgEl.dataset.voiceEmotion = data.expression;
           sendMascotSignal({ expression: data.expression || null, gesture: data.gesture || null });
         } else if (data.type === 'token') {
+          phase.textContent = 'Gerando resposta…';
           if (thoughtBox) thoughtBox.setLive(false);
           if (!visual.streaming) { visual.streaming = true; refreshVisualState(); }
           accumulated += data.content || '';
           bubble.innerHTML = md(accumulated);
           scrollToBottom(true);
         } else if (data.type === 'error') {
+          failed = true;
           const errBox = document.createElement('div');
           errBox.className = 'stream-error';
           errBox.textContent = `Erro do modelo: ${data.message}`;
           markVisualError();
           body.insertBefore(errBox, citationsContainer);
         } else if (data.type === 'done') {
+          completed = true;
           if (thoughtBox) thoughtBox.finish(data.reasoning_seconds);
           refreshOrganizerIfOpen();
           if (window.VictoriqueLibrary) window.VictoriqueLibrary.notifyActivity();
@@ -2387,6 +2435,7 @@ async function sendMessage() {
         }
       }
     }
+    if (!completed && !failed) throw new Error('A conexão terminou antes de concluir a resposta.');
   } catch (err) {
     if (err.name === 'AbortError') {
       aborted = true;
@@ -2396,6 +2445,7 @@ async function sendMessage() {
       note.textContent = 'Resposta interrompida.';
       body.insertBefore(note, citationsContainer);
     } else {
+      failed = true;
       bubble.innerHTML = `<p class="text-danger">Erro de comunicação: ${escape(err.message)}</p>`;
       markVisualError();
     }
@@ -2416,8 +2466,18 @@ async function sendMessage() {
       errBox.textContent = 'O modelo não respondeu. Confira se o motor do modo escolhido está rodando (status no canto inferior esquerdo).';
       body.insertBefore(errBox, citationsContainer);
     }
+    phase.remove();
     enhanceCodeBlocks(bubble);
-    bindMessageActions(assistantMsgEl, () => accumulated);
+    bindMessageActions(assistantMsgEl, () => accumulated, failed ? async () => {
+      if (assistantMsgEl.dataset.userMessageId) return replayTurn(assistantMsgEl.dataset.userMessageId);
+      if (currentConversationId !== turnBody.conversation_id || isGenerating) return;
+      const saved = await api(`/api/conversations/${currentConversationId}/messages`).catch(() => null);
+      const last = saved?.messages.at(-1);
+      if (last?.role === 'user' && last.content === text) return replayTurn(last.id);
+      userMsgEl.remove();
+      assistantMsgEl.remove();
+      await sendMessage({ message: text, attachments: sentAttachments, turn: turnBody });
+    } : null);
     btnSend.hidden = false;
     btnStop.hidden = true;
     updateSendState();
@@ -2439,8 +2499,10 @@ function abortGeneration(silent = false) {
   }
 }
 
-function renderMessage(role, content, sources = null, { reasoning = '', reasoningSeconds = null, attachments = null, toolTrace = null } = {}) {
+function renderMessage(role, content, sources = null, { reasoning = '', reasoningSeconds = null, attachments = null, toolTrace = null, userMessageId = '', unfinished = false } = {}) {
   const msg = document.createElement('div');
+  msg.dataset.userMessageId = userMessageId;
+  if (unfinished) msg.dataset.unfinished = 'true';
   msg.className = `message ${role}`;
   const bubble = document.createElement('div');
   bubble.className = 'message-bubble';
@@ -2489,14 +2551,15 @@ function renderMessage(role, content, sources = null, { reasoning = '', reasonin
   }
 
   messagesList.appendChild(msg);
-  if (content) bindMessageActions(msg, () => content);
+  if (content || userMessageId) bindMessageActions(msg, () => content);
   scrollToBottom();
   return msg;
 }
 
-function bindMessageActions(msg, getText) {
+function bindMessageActions(msg, getText, retry = null) {
   const actions = msg.querySelector('.msg-actions');
-  if (!actions || !getText()) return;
+  if (!actions) return;
+  const messageId = msg.dataset.userMessageId;
   actions.innerHTML = '';
   const add = (name, title, handler, extraClass = '') => {
     const b = document.createElement('button');
@@ -2509,13 +2572,49 @@ function bindMessageActions(msg, getText) {
     actions.appendChild(b);
     return b;
   };
-  add('copy', 'Copiar', (b) => copyText(getText(), b));
+  if (getText()) add('copy', 'Copiar', (b) => copyText(getText(), b));
   if (msg.classList.contains('user')) {
-    add('pencil', 'Editar e reenviar', () => setPrompt(getText()));
+    if (messageId) add('pencil', 'Editar em nova versão', () => editChatMessage(msg, messageId, getText()));
+    if (messageId && msg.dataset.unfinished === 'true') add('undo', 'Tentar novamente', () => replayTurn(messageId));
   } else {
-    const speak = add('volume', 'Ler em voz alta', () => speakText(getText(), msg.dataset.voiceEmotion || 'normal'), 'btn-speak');
-    speak.hidden = !ttsAvailable;
+    if (retry || messageId) add('undo', retry ? 'Tentar novamente' : 'Regenerar resposta',
+      retry || (() => replayTurn(messageId)));
+    if (getText()) {
+      const speak = add('volume', 'Ler em voz alta', () => speakText(getText(), msg.dataset.voiceEmotion || 'normal'), 'btn-speak');
+      speak.hidden = !ttsAvailable;
+    }
   }
+}
+
+function editChatMessage(msg, messageId, text) {
+  if (isGenerating || replayingTurn || msg.querySelector('.message-editor')) return;
+  const form = document.createElement('form');
+  form.className = 'message-editor';
+  const input = document.createElement('textarea');
+  input.value = text;
+  input.setAttribute('aria-label', 'Editar mensagem');
+  const submit = document.createElement('button');
+  submit.type = 'submit';
+  submit.className = 'btn btn-primary btn-sm';
+  submit.textContent = 'Enviar versão';
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'btn btn-secondary btn-sm';
+  cancel.textContent = 'Cancelar';
+  cancel.onclick = () => form.remove();
+  form.append(input, submit, cancel);
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (isGenerating || replayingTurn) return;
+    if (!input.value.trim() && !msg.querySelector('.msg-attachments')) {
+      input.focus();
+      return;
+    }
+    form.remove();
+    replayTurn(messageId, input.value.trim());
+  };
+  msg.appendChild(form);
+  input.focus();
 }
 
 function enhanceCodeBlocks(bubble) {
@@ -2556,6 +2655,19 @@ function appendToolEvent(container, text, className) {
 function renderCitations(container, sources) {
   container.innerHTML = '';
   (sources || []).forEach(s => {
+    if (s.url) {
+      let url;
+      try { url = new URL(s.url); } catch (_) { return; }
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+      const link = document.createElement('a');
+      link.className = 'citation-pill';
+      link.href = url.href;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = s.title || url.hostname;
+      container.appendChild(link);
+      return;
+    }
     const pill = document.createElement('span');
     pill.className = 'citation-pill';
     const page = s.page ? `pág. ${s.page}` : 'página não informada';

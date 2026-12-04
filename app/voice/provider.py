@@ -146,6 +146,7 @@ from dataclasses import asdict, dataclass, replace
 from queue import Empty, Full, Queue
 import asyncio
 import uuid
+from typing import Callable
 from app.voice.resources import scheduler
 from app.voice.speech_text import normalize, sentences, is_japanese
 from app.voice.profiles import (
@@ -172,6 +173,7 @@ class SpeechOptions:
     exaggeration: float | None = None
     cfg_weight: float | None = None
     ollama_released: Event | None = None
+    on_first_audio: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -225,6 +227,7 @@ class TTSProviderManager:
         self.guard = RLock()
         self.metrics = Metrics()
         self.stop_idle = Event()
+        self.warmup_cancel = Event()
         try:
             self.resources.idle_seconds = max(5, min(3600, int(os.environ.get("ASSISTANT_AUDIO_IDLE_SECONDS", "60"))))
         except ValueError:
@@ -256,11 +259,14 @@ class TTSProviderManager:
                        (getattr(active, "active_device", None) or "").startswith("Vulkan")):
             self.resources.close()
 
+    def cancel_warmup(self):
+        self.warmup_cancel.set()
+
     def preload_omnivoice(self):
-        """Load the selected resident voice engine at app startup."""
+        """Warm the voice in the background until the first interactive request."""
         from app.voice.settings import audio_settings
         current = audio_settings.current
-        if not current.enabled or current.route not in {"auto", "omnivoice"}:
+        if self.warmup_cancel.is_set() or not current.enabled or current.route not in {"auto", "omnivoice"}:
             return
         try:
             candidates = self._candidates(current.options(), require_enabled=False)
@@ -269,11 +275,15 @@ class TTSProviderManager:
             _, provider, profile = candidates[0]
             if not provider.supports_streaming:
                 return
-            with self._inference(provider, self.stop_idle, current.timeout) as inference_cancel:
+            with self._inference(provider, self.warmup_cancel, min(current.timeout, 40), warmup=True) as inference_cancel:
                 provider._start(inference_cancel, profile.refinement_steps)
-                provider._voice_name(profile, inference_cancel)
+                check_cancel(inference_cancel)
+                if ((provider.active_device or "").startswith("Vulkan") and not self.queue.pending
+                        and not scheduler.omni_gpu_pressure(provider, fresh_gpu=True)):
+                    provider.warm(profile, inference_cancel)
         except (AudioError, OSError, subprocess.SubprocessError) as exc:
-            logging.getLogger("voice").warning("Não foi possível pré-carregar o OmniVoice: %s", exc)
+            if not self.warmup_cancel.is_set():
+                logging.getLogger("voice").warning("Não foi possível aquecer o OmniVoice: %s", exc)
 
     @property
     def available(self):
@@ -444,7 +454,7 @@ class TTSProviderManager:
         return scheduler.omni_gpu_pressure(self.providers[0], fresh_gpu=True)
 
     @contextmanager
-    def _inference(self, provider, cancel, timeout, *, overlap=False, ollama_released=None):
+    def _inference(self, provider, cancel, timeout, *, overlap=False, ollama_released=None, warmup=False):
         kind = "tts_overlap" if overlap else "tts"
         with scheduler.inference(kind, cancel), self.resources.use(provider, cancel):
             omni = isinstance(provider, OmniVoiceProvider)
@@ -475,7 +485,7 @@ class TTSProviderManager:
                         expired.set()
                     if expired.is_set() or cancel.is_set():
                         inference_cancel.set()
-                        if expired.is_set():
+                        if expired.is_set() or (warmup and provider.warming):
                             try:
                                 provider.close()
                             except Exception:
@@ -653,6 +663,8 @@ class TTSProviderManager:
                                         if first:
                                             self.metrics["first_audio_seconds"] = monotonic()-started if index == 0 else self.metrics["first_audio_seconds"]
                                             put(("start", job, provider.pcm_rate, provider.pcm_channels, provider.pcm_width))
+                                            if index == 0 and options.on_first_audio:
+                                                options.on_first_audio()
                                             first = False
                                             any_output = True
                                         length += len(chunk)
@@ -670,6 +682,8 @@ class TTSProviderManager:
                                     if index == 0:
                                         self.metrics["first_audio_seconds"] = monotonic()-started
                                     put(("wav", job, wav))
+                                    if index == 0 and options.on_first_audio:
+                                        options.on_first_audio()
                                     any_output = True
                                 elapsed = max(0, monotonic()-began-(buffer_wait-previous_wait))
                                 if index == 0 and streaming:
@@ -767,6 +781,7 @@ class TTSProviderManager:
         return stream
 
     def _submit_response(self, text, options, response_id, *, source=None):
+        self.cancel_warmup()
         self.notice = None
         candidates = self._candidates(options)
         with self.guard:
@@ -784,6 +799,7 @@ class TTSProviderManager:
 
     def close(self):
         self.stop_idle.set()
+        self.cancel_warmup()
         self.queue.close()
         self.resources.close()
 

@@ -182,6 +182,7 @@ class ChatRequest(BaseModel):
     reasoning_level: Literal["light", "medium", "high", "maximum"] = "medium"
     conversation_language: Literal["pt", "ja"] | None = None
     voice: Optional[dict] = None
+    auto_web: bool | None = None
 
 class ConversationCreate(BaseModel):
     title: Optional[str] = "Nova Conversa"
@@ -677,7 +678,11 @@ async def voice_resources():
 
 @app.get("/api/voice/activity")
 async def voice_activity(after: int | None = None):
-    return audio_events.snapshot(after)
+    state = audio_events.snapshot(after)
+    job = tts_engine.active_job
+    if job and job.provider == "omnivoice":
+        state["device"] = tts_engine.providers[0].active_device
+    return state
 
 
 @app.get("/api/voice/profiles")
@@ -1204,7 +1209,8 @@ async def chat_endpoint(req: ChatRequest, request: Request):
         raise HTTPException(status_code=400, detail=str(exc))
 
     async def prepare_events(lead):
-        options = selection.snapshot(backend, model)
+        tts_engine.cancel_warmup()
+        options = replace(selection.snapshot(backend, model), on_first_audio=lead.audio_ready)
         if settings.tts_enabled and options.interrupt:
             tts_engine.queue.stop()
         can_speak = settings.tts_enabled and settings.tts_speak_responses and options.route != "disabled"
@@ -1219,6 +1225,15 @@ async def chat_endpoint(req: ChatRequest, request: Request):
         streamed_text = ""
         spoken_until = 0
         speech_id = uuid.uuid4().hex
+        saved_turn = req.model_dump(include={
+            "enable_rag", "deep_thinking", "reasoning_level", "conversation_language", "auto_web",
+        })
+        saved_turn.update(
+            backend=backend, model=model,
+            conversation_language=req.conversation_language or audio_settings.current.conversation_language,
+            auto_web=req.auto_web if req.auto_web is not None else preferences.load()["auto_web"],
+            voice={name: getattr(options, name) for name in SpeechSelection.model_fields},
+        )
         agen = assistant_engine.chat_stream(
             conversation_id=conv["id"],
             user_message=req.message,
@@ -1232,6 +1247,7 @@ async def chat_endpoint(req: ChatRequest, request: Request):
             attachments=files,
             conversation_language=req.conversation_language or audio_settings.current.conversation_language,
             managed_voice=True,
+            turn_settings=saved_turn,
         )
         try:
             async with scheduler.inference_async("llm"), aclosing(agen):
@@ -1361,6 +1377,16 @@ async def get_conversation_messages(conv_id: str):
         raise HTTPException(status_code=404, detail="Conversa não encontrada")
     messages = conversation_store.get_messages(conv_id)
     return {"conversation": conv, "messages": messages}
+
+@app.post("/api/conversations/{conv_id}/fork-turn/{message_id}")
+async def fork_chat_turn(conv_id: str, message_id: str):
+    try:
+        return await asyncio.to_thread(conversation_store.fork_turn, conv_id, message_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(409, "Não foi possível copiar um dos anexos.") from exc
+
 
 @app.put("/api/conversations/{conv_id}")
 async def rename_conversation(conv_id: str, req: ConversationUpdate):

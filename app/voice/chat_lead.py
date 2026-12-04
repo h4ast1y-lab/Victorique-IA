@@ -15,18 +15,23 @@ class ChatLead:
         self.released = not enabled
         self.queue = asyncio.Queue()
         self.timer = None
+        self.scheduled = False
+
+    def _start_timer(self):
+        if self.timer is None and not self.released:
+            self.timer = self.loop.call_later(VOICE_LEAD_SECONDS, self.release)
 
     def start(self, future):
-        if self.released or self.timer is not None:
+        if self.released or self.scheduled:
             return
-        self.timer = self.loop.call_later(VOICE_LEAD_SECONDS, self.release)
+        self.scheduled = True
+        self._start_timer()
         if future is not None:
-            future.add_done_callback(self._speech_done)
+            future.add_done_callback(lambda _: self.audio_ready())
 
-    def _speech_done(self, future):
-        if future.cancelled() or future.exception() is not None:
-            with suppress(RuntimeError):
-                self.loop.call_soon_threadsafe(self.release)
+    def audio_ready(self):
+        with suppress(RuntimeError):
+            self.loop.call_soon_threadsafe(self.release)
 
     def release(self):
         if not self.released:
@@ -42,7 +47,7 @@ class ChatLead:
                     async for chunk in source:
                         self.queue.put_nowait(chunk)
             finally:
-                if self.timer is None:
+                if not self.scheduled:
                     self.release()
                 self.queue.put_nowait(_DONE)
 
@@ -66,6 +71,7 @@ class ChatLead:
                     except (ValueError, AttributeError):
                         kind = None
                     if kind in {"token", "done"} and not self.released:
+                        self._start_timer()
                         waiting.append(item)
                     else:
                         yield item

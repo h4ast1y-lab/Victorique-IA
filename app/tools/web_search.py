@@ -1,59 +1,81 @@
 import asyncio
+from html import unescape
 import ipaddress
 import re
 import socket
 import urllib.parse
 from typing import Any, Dict
+from xml.etree import ElementTree
 import httpx
 
+def _plain(html: str) -> str:
+    return " ".join(unescape(re.sub(r"<[^>]+>", "", html)).split())
+
+
+def _duck_results(html: str):
+    links = re.findall(
+        r"""<a\b(?=[^>]*\bclass=['"]result-link['"])[^>]*\bhref=['"]([^'"]+)['"][^>]*>(.*?)</a>""",
+        html, re.S,
+    )
+    snippets = re.findall(r"""<td\b[^>]*\bclass=['"]result-snippet['"][^>]*>(.*?)</td>""", html, re.S)
+    # On pages with no snippet for a result, avoid associating a later result's
+    # snippet with the wrong citation.
+    if len(snippets) != len(links):
+        snippets = [""] * len(links)
+    for (link, title), snippet in zip(links, snippets):
+        link = unescape(link)
+        url = urllib.parse.parse_qs(urllib.parse.urlsplit(link).query).get("uddg", [link])[0]
+        yield {"title": _plain(title), "url": url, "snippet": _plain(snippet)}
+
+
+def _rss_results(data: bytes):
+    if len(data) > 256_000 or b"<!doctype" in data.lower():
+        return []
+    try:
+        tree = ElementTree.fromstring(data)
+    except ElementTree.ParseError:
+        return []
+    return [
+        {"title": _plain(item.findtext("title", "")), "url": item.findtext("link", ""),
+         "snippet": _plain(item.findtext("description", ""))}
+        for item in tree.findall("./channel/item")
+    ]
+
+
 async def search_web(query: str, max_results: int = 5) -> Dict[str, Any]:
-    """
-    Executes a web search via DuckDuckGo lite HTML parser.
-    Mandatory requirement: Must be authorized by the user before invocation.
-    """
-    url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    }
+    """Search public pages after the user enables web search or approves the tool."""
+    limit = max(1, min(10, max_results))
+    term = re.sub(r"^(?:quem (?:foi|é|era|são)|who (?:is|was|were))\s+", "", query, flags=re.I)
+    term = term.strip().rstrip("?") or query
+    sources = (
+        ("DuckDuckGo", "https://lite.duckduckgo.com/lite/", {"q": term}),
+        ("Bing", "https://www.bing.com/search", {"q": term, "format": "rss"}),
+    )
+    async with httpx.AsyncClient(timeout=5.0, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"}) as client:
+        for source, url, params in sources:
+            try:
+                response = await client.get(url, params=params)
+                if response.status_code != 200:
+                    continue
+                parsed = _duck_results(response.text) if source == "DuckDuckGo" else _rss_results(response.content)
+                results = [item for item in parsed if _is_safe_public_url(item["url"])][:limit]
+                if results:
+                    return {"query": query, "total_found": len(results), "results": results, "source": f"Web ({source})"}
+            except (httpx.HTTPError, ValueError):
+                continue
+    return {"query": query, "error": "A busca não retornou fontes públicas.", "results": []}
 
-    results = []
-    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
-        resp = await client.get(url, headers=headers)
-        if resp.status_code != 200:
-            return {
-                "query": query,
-                "error": f"Falha na busca web (status {resp.status_code})",
-                "results": []
-            }
 
-        html = resp.text
-        # Extract title and snippet patterns
-        links = re.findall(r'<a class="result__url" href="([^"]+)">([^<]+)</a>', html)
-        snippets = re.findall(r'<a class="result__snippet[^>]*>([\s\S]*?)</a>', html)
-
-        for i in range(min(len(links), len(snippets), max_results)):
-            link_url, display_url = links[i]
-            # Strip html tags from snippet
-            clean_snippet = re.sub(r'<[^>]+>', '', snippets[i]).strip()
-            # Duckduckgo redirect link cleanup
-            if "uddg=" in link_url:
-                parsed_q = urllib.parse.parse_qs(urllib.parse.urlparse(link_url).query)
-                real_url = parsed_q.get("uddg", [link_url])[0]
-            else:
-                real_url = link_url
-
-            results.append({
-                "title": display_url.strip(),
-                "url": real_url,
-                "snippet": clean_snippet
-            })
-
-    return {
-        "query": query,
-        "total_found": len(results),
-        "results": results,
-        "source": "Web (DuckDuckGo)"
-    }
+async def public_web_results(query: str) -> list[dict[str, str]]:
+    """Bounded read-only search for a turn where the user enabled automatic web."""
+    try:
+        response = await search_web(query, max_results=4)
+    except (httpx.HTTPError, TimeoutError):
+        return []
+    return [
+        {"title": unescape(item["title"])[:120], "url": item["url"][:1000], "snippet": item["snippet"][:360]}
+        for item in response.get("results", []) if _is_safe_public_url(item["url"])
+    ]
 
 
 MAX_REDIRECTS = 5
