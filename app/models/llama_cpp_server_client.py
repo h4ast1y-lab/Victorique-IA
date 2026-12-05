@@ -28,7 +28,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Union
 import httpx
 
 from app.config import DATA_DIR
-from app.models.events import ReasoningDelta
+from app.models.events import ReasoningDelta, TokenUsage
 from app.models.llama_context import fit_chat_payload
 from app.models.windows_ports import listening_pids, stop_server_process
 
@@ -36,7 +36,7 @@ logger = logging.getLogger("llama_cpp_server")
 
 # Caminho padrão da instalação local do llama.cpp.
 DEFAULT_LLAMA_CPP_DIR = Path(
-    os.environ.get("LLAMA_CPP_DIR", r"C:\Users\Usuário\llama.cpp")
+    os.environ.get("LLAMA_CPP_DIR", str(Path.home() / "llama.cpp"))
 )
 DEFAULT_SERVER_EXE = DEFAULT_LLAMA_CPP_DIR / "llama-server.exe"
 DEFAULT_MODEL_PATH = (
@@ -45,7 +45,7 @@ DEFAULT_MODEL_PATH = (
 DEFAULT_PORT = int(os.environ.get("LLAMA_CPP_PORT", "8899"))
 DEFAULT_HOST = os.environ.get("LLAMA_CPP_HOST", "127.0.0.1")
 DEFAULT_N_CTX = int(os.environ.get("LLAMA_CPP_N_CTX", "4096"))
-DEFAULT_N_GPU_LAYERS = int(os.environ.get("LLAMA_CPP_N_GPU_LAYERS", "33"))
+DEFAULT_N_GPU_LAYERS = os.environ.get("LLAMA_CPP_N_GPU_LAYERS", "auto")
 
 
 def to_openai_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -130,9 +130,10 @@ class LlamaCppServerClient:
         host: str = DEFAULT_HOST,
         port: int = DEFAULT_PORT,
         n_ctx: int = DEFAULT_N_CTX,
-        n_gpu_layers: int = DEFAULT_N_GPU_LAYERS,
+        n_gpu_layers: int | str = DEFAULT_N_GPU_LAYERS,
         transport: Optional[httpx.AsyncBaseTransport] = None,
         log_path: Optional[str | Path] = None,
+        mmproj_path: Optional[str | Path] = None,
     ):
         # Optional transport for tests (httpx.MockTransport).
         self._transport = transport
@@ -142,9 +143,12 @@ class LlamaCppServerClient:
         # Serializes starts: concurrent callers wait instead of spawning a
         # second process on the same port.
         self._start_lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
+        self._generation = 0
         self._starting = False
         self.server_exe = Path(server_exe or DEFAULT_SERVER_EXE)
         self.model_path = Path(model_path or DEFAULT_MODEL_PATH)
+        self.mmproj_path = Path(mmproj_path) if mmproj_path else None
         self.host = host
         self.port = port
         self.n_ctx = n_ctx
@@ -159,6 +163,10 @@ class LlamaCppServerClient:
         return self._available
 
     @property
+    def resident(self) -> bool:
+        return self._available or self._starting
+
+    @property
     def base_url(self) -> str:
         return self._base_url
 
@@ -170,6 +178,7 @@ class LlamaCppServerClient:
             "server_exe_exists": self.server_exe.is_file(),
             "model_path": str(self.model_path),
             "model_exists": self.model_path.is_file(),
+            "image_enabled": bool(self.mmproj_path and self.mmproj_path.is_file()),
             "host": self.host,
             "port": self.port,
             "n_ctx": self.n_ctx,
@@ -198,24 +207,30 @@ class LlamaCppServerClient:
         ``--jinja`` ativa o template de chat do modelo, necessário para
         chamadas de ferramenta nativas (campo ``tools`` / ``tool_calls``).
         """
-        return [
+        args = [
             str(self.server_exe),
             "-m", str(self.model_path),
             "--host", self.host,
             "--port", str(self.port),
             "--ctx-size", str(self.n_ctx),
-            "-ngl", str(self.n_gpu_layers),
             "--jinja",
         ]
+        if self.mmproj_path:
+            args.extend(("--mmproj", str(self.mmproj_path)))
+        if str(self.n_gpu_layers).lower() != "auto":
+            args.extend(("-ngl", str(self.n_gpu_layers)))
+        return args
 
     def start_in_background(self, wait_seconds: int = 180) -> None:
         """Inicia o servidor numa thread, sem bloquear quem chamou."""
-        if self._available or self._starting:
-            return
-        self._starting = True
-        threading.Thread(
-            target=self.start, args=(wait_seconds,), daemon=True, name="llama-server-start"
-        ).start()
+        with self._lifecycle_lock:
+            if self.resident:
+                return
+            self._starting = True
+            threading.Thread(
+                target=self._start, args=(wait_seconds, self._generation),
+                daemon=True, name="llama-server-start",
+            ).start()
 
     def start(self, wait_seconds: int = 120) -> bool:
         """Inicia o llama-server.exe se ainda não estiver vivo.
@@ -225,12 +240,22 @@ class LlamaCppServerClient:
         simultâneas esperam a que já está em andamento.
         Retorna True se o servidor estiver disponível ao final.
         """
+        with self._lifecycle_lock:
+            generation = self._generation
+        return self._start(wait_seconds, generation)
+
+    def _start(self, wait_seconds: int, generation: int) -> bool:
         with self._start_lock:
-            self._starting = True
+            with self._lifecycle_lock:
+                if generation != self._generation:
+                    return False
+                self._starting = True
             try:
-                return self._start_locked(wait_seconds)
+                return self._start_locked(wait_seconds, generation)
             finally:
-                self._starting = False
+                with self._lifecycle_lock:
+                    if generation == self._generation:
+                        self._starting = False
 
     def _open_log(self):
         if not self.log_path:
@@ -261,7 +286,7 @@ class LlamaCppServerClient:
         if n_ctx == self.n_ctx:
             return False
         self.n_ctx = n_ctx
-        if self._proc is None and not self._available:
+        if not self.resident:
             return False
         logger.info("Reiniciando llama-server com --ctx-size %s", n_ctx)
         self.stop()
@@ -307,16 +332,25 @@ class LlamaCppServerClient:
                        ", ".join(victims), self.port)
         return False
 
-    def _start_locked(self, wait_seconds: int) -> bool:
+    def _mark_ready(self, generation: int) -> bool:
+        with self._lifecycle_lock:
+            if generation != self._generation:
+                return False
+            self._available = True
+            self._init_error = None
+            return True
+
+    def _start_locked(self, wait_seconds: int, generation: int) -> bool:
         if self._proc is not None:
             # The server this app started in this run: reuse it while it is
             # alive and answering (another caller may have just started it).
             if self._proc.poll() is None and self.is_alive():
-                self._available = True
-                self._init_error = None
-                return True
+                return self._mark_ready(generation)
             logger.warning("llama-server deste app parou de responder; reiniciando")
-            self.stop()
+            with self._lifecycle_lock:
+                if generation != self._generation:
+                    return False
+                self._stop_process()
 
         # Turning the AI on always starts a fresh server: one left on the port
         # by an earlier run may still be busy with old requests. It is only
@@ -331,13 +365,11 @@ class LlamaCppServerClient:
                 return False
             # It could not be replaced (another program on the port, no
             # permission, or no exe/model to start ours): use it, not fail.
-            self._available = True
-            self._init_error = None
             logger.warning(
                 "Não foi possível reiniciar o servidor em %s; usando o que já está no ar",
                 self._base_url,
             )
-            return True
+            return self._mark_ready(generation)
 
         if not self.server_exe.is_file():
             self._init_error = f"llama-server.exe não encontrado: {self.server_exe}"
@@ -349,24 +381,29 @@ class LlamaCppServerClient:
             logger.error(self._init_error)
             return False
 
+        if self.mmproj_path and not self.mmproj_path.is_file():
+            self._init_error = f"Projetor multimodal não encontrado: {self.mmproj_path}"
+            return False
         args = self.build_args()
         logger.info("Iniciando llama-server: %s", " ".join(args))
 
-        log = self._open_log()
-        try:
-            self._proc = subprocess.Popen(
-                args,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-        except Exception as exc:
-            self._close_log()
-            self._init_error = f"Falha ao iniciar llama-server: {exc}"
-            logger.error(self._init_error)
-            return False
+        with self._lifecycle_lock:
+            if generation != self._generation:
+                return False
+            log = self._open_log()
+            try:
+                proc = self._proc = subprocess.Popen(
+                    args,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+            except Exception as exc:
+                self._close_log()
+                self._init_error = f"Falha ao iniciar llama-server: {exc}"
+                logger.error(self._init_error)
+                return False
 
-        proc = self._proc
         deadline = time.time() + wait_seconds
         while time.time() < deadline:
             if self._proc is not proc:
@@ -384,8 +421,8 @@ class LlamaCppServerClient:
                 self._close_log()
                 return False
             if self.is_alive():
-                self._available = True
-                self._init_error = None
+                if not self._mark_ready(generation):
+                    return False
                 logger.info(
                     "llama-server saudável em %s após %.1fs",
                     self._base_url,
@@ -398,11 +435,19 @@ class LlamaCppServerClient:
             f"llama-server não ficou saudável em {wait_seconds}s em {self._base_url}"
         )
         logger.error(self._init_error)
-        self.stop()
+        with self._lifecycle_lock:
+            if generation == self._generation:
+                self._stop_process()
         return False
 
     def stop(self):
         """Para o servidor llama-server se foi iniciado por este cliente."""
+        with self._lifecycle_lock:
+            self._generation += 1
+            self._starting = False
+            self._stop_process()
+
+    def _stop_process(self):
         # Cleared first, so a start still waiting for this process to load
         # sees it was cancelled instead of reporting a crash.
         proc, self._proc = self._proc, None
@@ -414,6 +459,7 @@ class LlamaCppServerClient:
                     proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+                    proc.wait(timeout=5)
             except Exception as exc:  # pragma: no cover - best effort
                 logger.warning("Erro ao parar llama-server: %s", exc)
         self._close_log()
@@ -492,7 +538,9 @@ class LlamaCppServerClient:
         max_tokens: int = 1024,
         tools: Optional[List[Dict]] = None,
         tool_calls_out: Optional[List[Dict]] = None,
-    ) -> AsyncGenerator[Union[str, ReasoningDelta], None]:
+        include_usage: bool = False,
+        reasoning_budget: Optional[int] = None,
+    ) -> AsyncGenerator[Union[str, ReasoningDelta, TokenUsage], None]:
         """Streaming de chat via llama-server (API compatível com OpenAI).
 
         Emite ``str`` para o texto da resposta e ``ReasoningDelta`` para o
@@ -521,8 +569,15 @@ class LlamaCppServerClient:
         }
         if tools:
             payload["tools"] = tools
+        if reasoning_budget is not None:
+            payload["reasoning_budget"] = reasoning_budget
+            payload["chat_template_kwargs"] = {"enable_thinking": reasoning_budget > 0}
+        if include_usage:
+            payload["stream_options"] = {"include_usage": True}
 
         pending_calls: Dict[int, Dict[str, Any]] = {}
+        reasoning_chars = 0
+        reasoning_limit_reached = False
 
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(600.0, connect=15.0),
@@ -551,15 +606,31 @@ class LlamaCppServerClient:
                         continue
                     choices = chunk.get("choices") or [{}]
                     delta = choices[0].get("delta") or {}
+                    if include_usage and choices[0].get("finish_reason"):
+                        from app.models.events import FinishReason
+                        yield FinishReason(choices[0]["finish_reason"])
 
                     reasoning = delta.get("reasoning_content")
                     if reasoning:
                         yield ReasoningDelta(reasoning)
+                        reasoning_chars += len(reasoning)
+                        if reasoning_budget and reasoning_chars >= reasoning_budget * 3:
+                            reasoning_limit_reached = True
+                            break
                     content = delta.get("content")
                     if content:
                         yield content
                     for part in delta.get("tool_calls") or []:
                         _merge_tool_call_delta(pending_calls, part)
+                    if include_usage and isinstance(chunk.get("usage"), dict):
+                        usage = chunk["usage"]
+                        counts = TokenUsage.from_counts(usage.get("prompt_tokens"), usage.get("completion_tokens"))
+                        if counts is not None:
+                            yield counts
+
+        if reasoning_limit_reached and include_usage:
+            from app.models.events import FinishReason
+            yield FinishReason("reasoning_limit")
 
         if tool_calls_out is not None:
             for index in sorted(pending_calls):
@@ -591,9 +662,10 @@ class LlamaCppServerClient:
 llama_cpp_server = LlamaCppServerClient(
     server_exe=os.environ.get("LLAMA_CPP_SERVER_EXE"),
     model_path=os.environ.get("LLAMA_CPP_MODEL_PATH"),
+    mmproj_path=os.environ.get("LLAMA_CPP_MMPROJ"),
     host=os.environ.get("LLAMA_CPP_HOST", DEFAULT_HOST),
     port=int(os.environ.get("LLAMA_CPP_PORT", str(DEFAULT_PORT))),
     n_ctx=int(os.environ.get("LLAMA_CPP_N_CTX", str(DEFAULT_N_CTX))),
-    n_gpu_layers=int(os.environ.get("LLAMA_CPP_N_GPU_LAYERS", str(DEFAULT_N_GPU_LAYERS))),
+    n_gpu_layers=DEFAULT_N_GPU_LAYERS,
     log_path=DATA_DIR / "llama-server.log",
 )

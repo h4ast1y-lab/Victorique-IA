@@ -59,6 +59,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   loadAvatarPhoto();
   await loadPreferences();
   await loadBackendMode();
+  initModelProvider();
   await loadProfiles();
   await loadProjects();
   await Promise.all([loadConversations(), loadDocuments(), loadMemories()]);
@@ -122,6 +123,7 @@ function setupEventListeners() {
   $('btnSaveProject').addEventListener('click', saveProject);
   $('btnSaveMemory').addEventListener('click', saveMemory);
 
+  $('btnCaptureScreen').addEventListener('click', captureChatScreen);
   $('btnAttachChat').addEventListener('click', () => chatFileInput.click());
   chatFileInput.addEventListener('change', (e) => {
     addChatFiles(e.target.files);
@@ -276,6 +278,42 @@ function addChatFiles(fileList) {
   }
   renderAttachTray();
   chatInput.focus();
+}
+
+async function captureChatScreen() {
+  const button = $('btnCaptureScreen');
+  const pasteHint = 'No Windows, pressione Win + Shift + S, selecione uma região e cole aqui com Ctrl + V.';
+  if (!navigator.mediaDevices?.getDisplayMedia) {
+    toast(pasteHint);
+    chatInput.focus();
+    return;
+  }
+  button.disabled = true;
+  let stream;
+  let video;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({video: true, audio: false});
+    video = document.createElement('video');
+    video.muted = true;
+    video.srcObject = stream;
+    await video.play();
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    if (!canvas.width || !canvas.height) throw new Error('Quadro de tela vazio');
+    canvas.getContext('2d').drawImage(video, 0, 0);
+    stream.getTracks().forEach(track => track.stop());
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    if (!blob) throw new Error('Falha ao preparar a captura');
+    addChatFiles([new File([blob], 'captura-de-tela.png', {type: 'image/png'})]);
+  } catch (_) {
+    toast(pasteHint);
+    chatInput.focus();
+  } finally {
+    stream?.getTracks().forEach(track => track.stop());
+    if (video) video.srcObject = null;
+    button.disabled = false;
+  }
 }
 
 async function uploadChatFile(item, file) {
@@ -468,8 +506,9 @@ async function api(path, options = {}) {
       const data = await res.json();
       detail = data.detail || data.error || detail;
     } catch (_) { /* not JSON */ }
-    throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+    throw new Error(typeof detail === 'string' ? detail : detail.message || JSON.stringify(detail));
   }
+  if (options.responseType === 'blob') return res.blob();
   const ct = res.headers.get('content-type') || '';
   return ct.includes('application/json') ? res.json() : res.text();
 }
@@ -531,6 +570,9 @@ function setupTurboSwitch() {
 }
 
 function setupDeepThinkingButton() {
+  $('reasoningLevel').addEventListener('change', () => {
+    savePref('reasoning_level', $('reasoningLevel').value, { immediate: true, quiet: true });
+  });
   $('btnDeepThinking').addEventListener('click', () => {
     const on = !prefs.deep_thinking;
     savePref('deep_thinking', on, { immediate: true, quiet: true });
@@ -600,6 +642,7 @@ function applyAppearance() {
   messagesList.classList.toggle('hide-tools', prefs.show_tool_events === false);
   $('suggestions').classList.toggle('on', prefs.show_suggestions !== false);
   const deep = !!prefs.deep_thinking;
+  $('reasoningLevel').value = prefs.reasoning_level || 'medium';
   $('btnDeepThinking').setAttribute('aria-pressed', String(deep));
   $('btnDeepThinking').classList.toggle('on', deep);
   $('turboBadge').hidden = !prefs.turbo_mode;
@@ -734,6 +777,8 @@ async function checkHealth() {
       label = ok ? 'Claude Code pronto' : 'Claude Agent SDK ausente';
     } else if (backend === 'codex') {
       label = ok ? 'Codex pronto' : 'Codex não instalado';
+    } else if (backend === 'api') {
+      label = ok ? `API · ${data.default_model}` : 'Configure a API personalizada';
     } else if (backend === 'ollama') {
       ok = !!data.ollama_online && data.default_model_installed !== false;
       label = !data.ollama_online ? 'Ollama desconectado'
@@ -763,90 +808,794 @@ async function checkHealth() {
 }
 
 function backendLabel(value) {
-  return { 'claude-code': 'Claude Code', codex: 'Codex', ollama: 'Ollama', 'llama-cpp': 'llama.cpp', 'llama-cpp-server': 'llama.cpp' }[value] || value || '—';
+  return { 'claude-code': 'Claude Code', codex: 'Codex', api: 'API personalizada', ollama: 'Ollama', 'llama-cpp': 'llama.cpp', 'llama-cpp-server': 'llama.cpp' }[value] || value || '—';
+}
+
+let knownVoiceProfiles = [];
+let spontaneousVoiceEnabled = false;
+let recording = null;
+let recordingAbort = null;
+let recordTimer = null;
+let recordStarting = false;
+let cancelRequested = false;
+let stopRequested = false;
+let pointerPressAt = 0;
+
+function voiceSelection(overrides = {}) {
+  return { language: $('voiceSpeechLanguage').value, route: $('voiceRouting').value,
+    allow_fallback: $('voiceFallback').checked, volume: Number($('voiceVolume').value),
+    output_device: $('voiceOutput').value === '' ? null : Number($('voiceOutput').value),
+    profile_id: $('voiceIdentity').value || null, fallback_profile_id: $('voiceFallbackIdentity').value || null,
+    intensity: Number($('voiceIntensity').value), refinement_steps: Number($('voiceRefinement').value),
+    exaggeration: $('voiceExpressiveness').value === '' ? null : Number($('voiceExpressiveness').value),
+    cfg_weight: $('voiceCFG').value === '' ? null : Number($('voiceCFG').value),
+    timeout: Number($('voiceTimeout').value) || 120, interrupt: $('voiceInterrupt').checked, ...overrides };
+}
+
+function fillVoiceIdentities() {
+  const primary = $('voiceIdentity');
+  const fallback = $('voiceFallbackIdentity');
+  const oldPrimary = primary.value, oldFallback = fallback.value;
+  const route = $('voiceRouting').value;
+  primary.replaceChildren(new Option('Escolher depois', ''));
+  fallback.replaceChildren(new Option('Escolher depois', ''));
+  knownVoiceProfiles.forEach(p => {
+    if (p.provider === (route === 'chatterbox' ? 'chatterbox' : 'omnivoice')) {
+      primary.add(new Option(p.name + ' · ' + p.provider, p.id));
+    }
+    if (p.provider === 'chatterbox') fallback.add(new Option(p.name, p.id));
+  });
+  if ([...primary.options].some(x => x.value === oldPrimary)) primary.value = oldPrimary;
+  if ([...fallback.options].some(x => x.value === oldFallback)) fallback.value = oldFallback;
+}
+
+async function initVoiceProfiles() {
+  const info = await api('/api/voice/profiles');
+  knownVoiceProfiles = info.profiles;
+  const savedList = $('voiceSavedProfilesList');
+  const savedStatus = $('voiceSavedProfilesStatus');
+  function renderSavedProfiles() {
+    savedList.replaceChildren(...knownVoiceProfiles.map(profile => {
+      const row = document.createElement('li');
+      const title = document.createElement('strong');
+      title.textContent = profile.name;
+      const engine = document.createElement('small');
+      engine.textContent = profile.provider === 'omnivoice' ? 'OmniVoice' : 'Chatterbox';
+      row.append(title, engine);
+      if (profile.removable) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn btn-secondary btn-sm';
+        button.textContent = 'Remover';
+        button.setAttribute('aria-label', `Remover perfil ${profile.name}`);
+        button.onclick = async () => {
+          if (!window.confirm(`Remover o perfil “${profile.name}”? A amostra importada será preservada.`)) return;
+          button.disabled = true;
+          try {
+            await api(`/api/voice/profiles/${encodeURIComponent(profile.id)}`, {method: 'DELETE'});
+            knownVoiceProfiles = (await api('/api/voice/profiles')).profiles;
+            fillVoiceIdentities();
+            fillAudioConfiguration((await api('/api/voice/settings')).settings);
+            renderSavedProfiles();
+            savedStatus.textContent = 'Perfil removido. A amostra continua disponível.';
+          } catch (err) {
+            savedStatus.textContent = err.message;
+            button.disabled = false;
+          }
+        };
+        row.appendChild(button);
+      }
+      return row;
+    }));
+  }
+  renderSavedProfiles();
+  const message = $('voiceProfileMessage');
+  const importedReferences = $('voiceProfileImported');
+  const reference = $('voiceProfileReference');
+  const transcript = $('voiceProfileTranscript');
+  const authorized = $('voiceProfileAuthorized');
+  const referenceControls = ['voiceProfileProvider', 'voiceProfileMode', 'voiceProfileSource',
+    'voiceProfileImported', 'voiceProfileReference', 'voiceProfileTranscript', 'voiceProfileAuthorized',
+    'voiceProfilePrepare', 'voiceProfileImport', 'voiceProfileTranscribe', 'voiceProfileSave'];
+  let referenceBusy = false;
+  const runReferenceAction = async action => {
+    if (referenceBusy) return;
+    referenceBusy = true;
+    referenceControls.forEach(id => $(id).disabled = true);
+    try { await action(); }
+    catch (err) { message.textContent = err.message; }
+    finally {
+      referenceControls.forEach(id => $(id).disabled = false);
+      referenceBusy = false;
+    }
+  };
+  const refreshImportedReferences = async () => {
+    const {references} = await api('/api/voice/profiles/imported-references');
+    const timeFormat = new Intl.DateTimeFormat('pt-BR', {dateStyle:'short', timeStyle:'short'});
+    importedReferences.replaceChildren(new Option(references.length ? 'Selecione uma amostra' : 'Nenhuma amostra importada', ''));
+    for (const item of references) {
+      const date = timeFormat.format(new Date(item.imported_at * 1000));
+      importedReferences.add(new Option(date + ' · ' + item.name.slice(0, 8), item.name));
+    }
+    if (references.some(item => item.name === reference.value.trim())) importedReferences.value = reference.value.trim();
+  };
+  $('voiceProfileEditor').addEventListener('toggle', () => {
+    if ($('voiceProfileEditor').open) refreshImportedReferences().catch(err => { message.textContent = err.message; });
+  });
+  const fillModels = () => {
+    const select = $('voiceProfileModel');
+    select.replaceChildren(...info.models[$('voiceProfileProvider').value].map(m => new Option(m, m)));
+  };
+  fillModels();
+  const updateProfileControls = () => {
+    fillModels();
+    const omni = $('voiceProfileProvider').value === 'omnivoice';
+    $('voiceProfileMode').querySelector('option[value=design]').disabled = !omni;
+    if (!omni) $('voiceProfileMode').value = 'reference';
+    $('voiceProfileChatter').hidden = omni;
+    $('voiceProfileOmni').hidden = !omni;
+    const design = $('voiceProfileMode').value === 'design';
+    $('voiceProfileSample').hidden = design;
+    $('voiceProfileEncodedFields').hidden = !omni;
+    for (const id of ['voiceProfileEncoded', 'voiceProfileCodec', 'voiceProfileStyle']) {
+      const show = omni && (id === 'voiceProfileStyle' ? design : !design);
+      $(id).hidden = !show;
+      document.querySelector('label[for="' + id + '"]').hidden = !show;
+    }
+    for (const id of ['voiceProfileSource', 'voiceProfileImported', 'voiceProfileReference', 'voiceProfileTranscript']) {
+      $(id).hidden = design;
+      document.querySelector('label[for="' + id + '"]').hidden = design;
+    }
+    $('voiceProfilePrepare').hidden = design;
+    $('voiceProfileImport').hidden = design;
+    $('voiceProfileTranscribe').hidden = design;
+  };
+  $('voiceProfileProvider').onchange = updateProfileControls;
+  $('voiceProfileMode').onchange = updateProfileControls;
+  const openProfile = provider => {
+    if (referenceBusy) return;
+    $('voiceProfileProvider').value = provider;
+    updateProfileControls();
+    $('voiceProfileEditor').open = true;
+    $('voiceProfileName').focus();
+  };
+  $('voiceConfigurePrimary').onclick = () => openProfile($('voiceRouting').value === 'chatterbox' ? 'chatterbox' : 'omnivoice');
+  $('voiceConfigureSecondary').onclick = () => openProfile('chatterbox');
+  updateProfileControls();
+  $('voiceRouting').addEventListener('change', fillVoiceIdentities);
+  // Populate both engines before the saved UI selections are restored.
+  const primary = $('voiceIdentity');
+  primary.replaceChildren(new Option('Escolher depois', ''));
+  const fallback = $('voiceFallbackIdentity');
+  fallback.replaceChildren(new Option('Escolher depois', ''));
+  knownVoiceProfiles.forEach(p => {
+    primary.add(new Option(p.name + ' · ' + p.provider, p.id));
+    if (p.provider === 'chatterbox') fallback.add(new Option(p.name, p.id));
+  });
+  $('voiceProfilePrepare').onclick = () => runReferenceAction(async () => {
+    await api('/api/voice/profiles/prepare-import', {method: 'POST', body: {
+      path: $('voiceProfileSource').value.trim(), provider: $('voiceProfileProvider').value,
+      authorized: authorized.checked
+    }});
+    message.textContent = 'Formato do caminho validado. Use Importar e transcrever para continuar.';
+  });
+  $('voiceProfileImport').onclick = () => {
+    if (!authorized.checked || $('voiceEnabled').checked) {
+      message.textContent = 'Desative a síntese e confirme que você tem autorização para usar a amostra.'; return;
+    }
+    return runReferenceAction(async () => {
+      message.textContent = 'Importando e transcrevendo com o Whisper local…';
+      const result = await api('/api/voice/profiles/import-reference', {method:'POST', body:{
+        path: $('voiceProfileSource').value.trim(), provider: $('voiceProfileProvider').value,
+        authorized:true, confirmed:true
+      }});
+      reference.value = result.destination;
+      transcript.value = result.transcript || '';
+      const error = result.transcription_error;
+      message.textContent = error
+        ? 'Amostra importada. ' + (error.message || error)
+        : 'Amostra importada. Confira a transcrição e salve o perfil.';
+      await refreshImportedReferences().catch(() => {});
+    });
+  };
+  const transcribeReference = () => {
+    if (!authorized.checked) {
+      message.textContent = 'Confirme a autorização de uso da amostra para transcrevê-la.';
+      return;
+    }
+    return runReferenceAction(async () => {
+      message.textContent = 'Transcrevendo a amostra com o Whisper local…';
+      const result = await api('/api/voice/profiles/transcribe-reference', {method:'POST', body:{
+        name:reference.value.trim(), authorized:true
+      }});
+      transcript.value = result.transcript;
+      message.textContent = 'Confira a transcrição e salve o perfil.';
+    });
+  };
+  $('voiceProfileTranscribe').onclick = transcribeReference;
+  importedReferences.onchange = () => {
+    if (!importedReferences.value || importedReferences.value === reference.value.trim()) return;
+    reference.value = importedReferences.value;
+    transcript.value = '';
+    return transcribeReference();
+  };
+  authorized.addEventListener('change', () => {
+    if (authorized.checked && importedReferences.value && !transcript.value.trim()) transcribeReference();
+  });
+  reference.onchange = () => {
+    if (reference.value.trim() !== importedReferences.value) importedReferences.value = '';
+  };
+  $('voiceProfileSave').onclick = async () => {
+    try {
+      const mode = $('voiceProfileMode').value;
+      const languages = [];
+      if ($('voiceProfilePT').checked) languages.push('pt');
+      if ($('voiceProfileJA').checked) languages.push('ja');
+      await api('/api/voice/profiles', {method:'POST', body:{
+        id: crypto.randomUUID(), name: $('voiceProfileName').value.trim(),
+        provider: $('voiceProfileProvider').value, model: $('voiceProfileModel').value, mode, languages,
+        neutral: mode === 'reference' ? {
+          audio: $('voiceProfileReference').value.trim() || null,
+          encoded: $('voiceProfileProvider').value === 'omnivoice' ? $('voiceProfileEncoded').value.trim() || null : null,
+          encoded_codec: $('voiceProfileProvider').value === 'omnivoice' ? $('voiceProfileCodec').value || null : null,
+          transcript: $('voiceProfileTranscript').value.trim() || null,
+          authorized: $('voiceProfileAuthorized').checked
+        } : null,
+        defaults: {
+          style_instructions: mode === 'design' ? $('voiceProfileStyle').value.trim() || null : null,
+          exaggeration: Number($('voiceProfileExaggeration').value),
+          cfg_weight: Number($('voiceProfileCFG').value),
+          seed: Number($('voiceProfileSeed').value), refinement_steps: Number($('voiceProfileSteps').value)
+        },
+        emotions: JSON.parse($('voiceProfilePresets').value.trim() || '{}')
+      }});
+      knownVoiceProfiles = (await api('/api/voice/profiles')).profiles;
+      fillVoiceIdentities();
+      renderSavedProfiles();
+      message.textContent = 'Metadados salvos. Escolha uma voz compatível antes da ativação.';
+    } catch (err) { message.textContent = err.message; }
+  };
+}
+
+let audioConfig = null;
+let audioConfigUpdates = Promise.resolve();
+let diagnosticRecording = false;
+const audioSettingsControls = {
+  enabled: 'voiceEnabled', auto_play: 'voiceAutoPlay', microphone: 'voiceMicEnabled',
+  spontaneous: 'voiceSpontaneous', language: 'voiceSpeechLanguage', route: 'voiceRouting',
+  profile_id: 'voiceIdentity', fallback_profile_id: 'voiceFallbackIdentity', allow_fallback: 'voiceFallback',
+  refinement: 'voiceRefinement', quantization: 'voiceQuant', omni_device: 'voiceOmniDevice',
+  conversation_language: 'voiceConversationLanguage', recognition_language: 'voiceRecognitionLanguage',
+  recognition_model: 'voiceWhisperModel', input_device: 'voiceMic', output_device: 'voiceOutput',
+  volume: 'voiceVolume', interrupt: 'voiceInterrupt', push_to_talk: 'voicePushToTalk',
+  auto_submit: 'voiceAutoSubmit', timeout: 'voiceTimeout', intensity: 'voiceIntensity',
+  exaggeration: 'voiceExpressiveness', cfg_weight: 'voiceCFG',
+  chatter_device: 'voiceChatterDevice', idle_unload: 'voiceIdleUnload', cache_previews: 'voiceCachePreviews', omni_runtime: 'voiceOmniRuntime',
+  omni_model_dir: 'voiceOmniModels', omni_codec: 'voiceOmniCodec', chatter_python: 'voiceChatterPython',
+  chatter_models: 'voiceChatterModels', whisper_model: 'voiceWhisperPath'
+};
+const voicePathKeys = ['omni_runtime','omni_model_dir','omni_codec','chatter_python','chatter_models','whisper_model'];
+function readAudioConfiguration(paths = false) {
+  const values = {...audioConfig};
+  for (const [key, id] of Object.entries(audioSettingsControls)) {
+    if (voicePathKeys.includes(key) && !paths) continue;
+    const el = $(id);
+    values[key] = el.type === 'checkbox' ? el.checked : el.value;
+  }
+  for (const key of ['refinement','volume','timeout','intensity']) values[key] = Number(values[key]);
+  for (const key of ['input_device','output_device','exaggeration','cfg_weight']) values[key] = values[key] === '' ? null : Number(values[key]);
+  values.profile_id ||= null;
+  values.fallback_profile_id ||= null;
+  if (!values.enabled) values.spontaneous = false;
+  return values;
+}
+function setVoiceEngineControls() {
+  const route = $('voiceRouting').value;
+  const omni = route === 'auto' || route === 'omnivoice';
+  const chatter = route === 'chatterbox' || (route === 'auto' && $('voiceFallback').checked);
+  $('voiceOmniControls').hidden = !omni;
+  $('voiceRefinement').disabled = !omni;
+  $('voiceChatterControls').hidden = !chatter;
+  $('voiceFallback').disabled = route !== 'auto';
+  $('voiceFallbackIdentity').disabled = route !== 'auto';
+  $('voiceEconomy').checked = $('voiceQuant').value === 'Q4_K_M';
+  $('voiceEconomy').disabled = !omni;
+  $('voiceSpontaneous').disabled = !$('voiceEnabled').checked;
+}
+function fillAudioConfiguration(values) {
+  audioConfig = values;
+  for (const [key, id] of Object.entries(audioSettingsControls)) {
+    const el = $(id);
+    if (el.type === 'checkbox') el.checked = !!values[key];
+    else {
+      const wanted = values[key] ?? '';
+      if (el.tagName === 'SELECT' && ![...el.options].some(o => o.value === String(wanted))) {
+        if (['input_device','output_device','recognition_model'].includes(key)) {
+          el.add(new Option('Indisponível (' + wanted + ')', String(wanted)));
+        }
+      }
+      el.value = wanted;
+      if (key === 'route') fillVoiceIdentities();
+    }
+  }
+  setVoiceEngineControls();
+  $('voiceVolumeValue').textContent = Math.round(values.volume * 100) + '%';
+  $('lifeVoiceMirror').checked = values.enabled && values.spontaneous;
+}
+function persistAudioConfiguration({activate = false, paths = false} = {}) {
+  const candidate = readAudioConfiguration(paths);
+  audioConfigUpdates = audioConfigUpdates.catch(() => {}).then(async () => {
+    try {
+      const result = await api('/api/voice/settings', {method:'POST', body:{settings:candidate, activate}});
+      fillAudioConfiguration(result.settings);
+      await refreshVoiceStatus();
+      if (paths) await verifyAudioDependencies();
+      return true;
+    } catch (err) {
+      if (audioConfig) fillAudioConfiguration(audioConfig);
+      toast(err.message, 'error');
+      return false;
+    }
+  });
+  return audioConfigUpdates;
+}
+function initAudioConfiguration(result) {
+  fillAudioConfiguration(result.settings);
+  for (const [key,id] of Object.entries(audioSettingsControls)) {
+    if (voicePathKeys.includes(key)) continue;
+    $(id).addEventListener('change', () => {
+      const activating = key === 'enabled' && $(id).checked;
+      if (activating && !window.confirm('Ativar a síntese local com o perfil de voz selecionado?')) {
+        $(id).checked = false;
+        return;
+      }
+      if (key === 'enabled' && !$(id).checked) $('voiceSpontaneous').checked = false;
+      if (key === 'route' && $(id).value === 'disabled') {
+        $('voiceEnabled').checked = false;
+        $('voiceSpontaneous').checked = false;
+      }
+      setVoiceEngineControls();
+      persistAudioConfiguration({activate: activating});
+    });
+  }
+  $('voiceEconomy').onchange = () => {
+    $('voiceQuant').value = $('voiceEconomy').checked ? 'Q4_K_M' : 'Q8_0';
+    persistAudioConfiguration();
+  };
+  $('voiceApplyPaths').onclick = () => persistAudioConfiguration({paths:true});
+  $('voiceCheckDependencies').onclick = () => verifyAudioDependencies();
+  $('voiceSimulate').onclick = async () => {
+    try {
+      const result = await api('/api/voice/simulate-queue', {method:'POST'});
+      $('voiceSimulateResult').textContent = result.ok ? 'Fila e cancelamento verificados.' : 'Falha na simulação da fila.';
+    } catch(err) { $('voiceSimulateResult').textContent = err.message; }
+  };
+  $('voiceTestRecognition').onclick = async () => {
+    if (diagnosticRecording && (recording || recordStarting)) return stopVoiceRecording();
+    if (!sttAvailable || recording || recordStarting || recordingAbort) return;
+    diagnosticRecording = true;
+    $('voiceTestResult').textContent = 'Iniciando gravação. Fale uma frase e pressione Parar teste.';
+    await startVoiceRecording();
+    if (recording) {
+      $('voiceTestRecognition').textContent = 'Parar teste';
+      $('voiceTestCancel').hidden = false;
+    } else finishRecognitionDiagnostic();
+  };
+  $('voiceTestCancel').onclick = async () => {
+    await cancelVoiceRecording();
+    $('voiceTestResult').textContent = 'Teste cancelado; gravação descartada.';
+    finishRecognitionDiagnostic();
+  };
+}
+function finishRecognitionDiagnostic() {
+  diagnosticRecording = false;
+  $('voiceTestRecognition').textContent = 'Gravar teste';
+  $('voiceTestCancel').hidden = true;
+}
+async function refreshVoiceStatus() {
+  const [tts, stt, resource] = await Promise.all([api('/api/tts/status'), api('/api/stt/status'), api('/api/voice/resources')]);
+  ttsAvailable = tts.available === true;
+  spontaneousVoiceEnabled = tts.spontaneous_enabled === true;
+  sttAvailable = stt.available === true && !!audioConfig?.microphone;
+  $('vicVoiceGenerate').disabled = !ttsAvailable;
+  btnVoiceListen.hidden = !(sttAvailable && micAvailable);
+  $('voiceTestRecognition').disabled = !(sttAvailable && micAvailable);
+  voiceBadge('voiceStatus', tts.available, tts.available ? 'Ativa' : tts.configured ? 'Pronta para ativar' : 'Escolha um perfil');
+  voiceBadge('voiceRecognitionStatus', sttAvailable, sttAvailable ? (micAvailable ? 'Pronto para ditar' : 'Transcrição por arquivo') :
+    stt.available ? 'Desativado' : 'Instalação necessária');
+  omniAvailable = tts.providers.some(provider => provider.engine === 'omnivoice.cpp' && provider.available);
+  const omni = tts.providers.find(provider => provider.engine === 'omnivoice.cpp');
+  const omniState = omni?.model_state;
+  const omniLabel = !omniAvailable ? 'Instalação necessária' :
+    omni?.warming ? 'Aquecendo na GPU' :
+    omni?.model_warmed ? 'Aquecido' :
+    omniState === 'ready' ? 'Carregado · aguardando primeira síntese' :
+      omniState === 'loading' ? 'Carregando modelo' :
+        omniState === 'cli_running' ? 'CLI carregando ou gerando' :
+          'Instalado · modelo descarregado';
+  voiceBadge('voiceOmniStatus', omniState === 'ready', omniLabel);
+  $('voiceOmniStatus').title = omni?.model_persistent
+    ? 'O servidor mantém o modelo carregado enquanto estiver ativo.'
+    : 'A CLI carrega o modelo em cada geração e o descarrega ao terminar.';
+  $('voiceOmniPreview').disabled = !omniAvailable || omniPreviewBusy;
+  $('voiceOmniPreview').hidden = !omniAvailable;
+  $('voiceUseOmni').hidden = !omniAvailable;
+  $('voiceUseOmni').disabled = audioConfig?.route === 'omnivoice' && !!audioConfig?.profile_id;
+  $('voiceGoInstall').hidden = omniAvailable;
+  $('voiceTestUpload').disabled = !sttAvailable || !($('voiceTestFile').files.length) || voiceUploadBusy;
+  $('voiceActiveProvider').textContent = 'Motor: ' + (tts.job?.provider || tts.engine || $('voiceRouting').selectedOptions[0]?.textContent || 'nenhum') +
+      ' · Fila: ' + tts.pending + ' · ' + tts.providers.map(p => p.engine + ': ' + (p.available ?
+      (p.model_state === 'cli_running' ? 'CLI carregando ou gerando' :
+        p.requested_running_device || (p.running ? 'em execução' : 'instalado')) : 'indisponível')).join(' / ');
+  document.querySelectorAll('.btn-speak').forEach(button => button.hidden = !ttsAvailable);
+  const r = resource.resources || {}, m = tts.metrics || {};
+  const gb = (used, total) => Number.isFinite(used) && Number.isFinite(total) ? (used/1073741824).toFixed(2) + '/' + (total/1073741824).toFixed(2) + ' GiB' : 'não medido';
+  const time = value => Number.isFinite(value) ? value.toFixed(2) + ' s' : 'ainda não medido';
+  $('voicePerformance').textContent = 'RAM: ' + gb(r.ram_used,r.ram_total) + ' · VRAM: ' + gb(r.vram_used,r.vram_total) +
+    ' · Geração: ' + time(m.generation_seconds) + ' · Tempo até o início da fala: ' + time(m.first_playback_seconds) + ' · Primeiro trecho gerado: ' + time(m.first_audio_seconds) +
+    ' · Reconhecimento: ' + time(stt.latency_seconds) + ' · Inferências ativas: ' + (resource.active.join(', ') || 'ocioso');
+}
+let omniAvailable = false;
+let omniPreviewBusy = false;
+let voiceUploadBusy = false;
+let voicePreviewUrl = null;
+let voiceInstallTimer = null;
+let voiceInstalling = false;
+
+function voiceBadge(id, ready, message) {
+  const badge = $(id);
+  badge.dataset.ready = String(ready);
+  if (badge.textContent !== message) badge.textContent = message;
+}
+
+function initVoiceTabs() {
+  const tabs = [...document.querySelectorAll('.voice-tabs [role="tab"]')];
+  const select = tab => {
+    for (const item of tabs) {
+      const active = item === tab;
+      item.setAttribute('aria-selected', active);
+      item.tabIndex = active ? 0 : -1;
+      $(item.getAttribute('aria-controls')).hidden = !active;
+    }
+    if (tab.id === 'voiceTabInstall') {
+      verifyAudioDependencies();
+      refreshVoiceInstallation();
+    }
+  };
+  tabs.forEach((tab, index) => {
+    tab.onclick = () => select(tab);
+    tab.onkeydown = event => {
+      const positions = {ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length,
+        Home: 0, End: tabs.length - 1};
+      if (!Object.hasOwn(positions, event.key)) return;
+      event.preventDefault();
+      const next = tabs[positions[event.key]];
+      select(next);
+      next.focus();
+    };
+  });
+}
+
+async function refreshVoiceInstallation() {
+  clearTimeout(voiceInstallTimer);
+  try {
+    const job = await api('/api/voice/installation');
+    const wasInstalling = voiceInstalling;
+    voiceInstalling = job.status === 'running';
+    $('voiceInstallProgress').hidden = job.status === 'idle';
+    $('voiceInstallMessage').textContent = job.message || '';
+    const bar = $('voiceInstallBar');
+    bar.hidden = !voiceInstalling;
+    if (job.total) bar.value = job.received / job.total * 100;
+    else bar.removeAttribute('value');
+    $('voiceInstallBytes').textContent = job.total ? Math.round(job.received / 1e6) + ' / ' + Math.round(job.total / 1e6) + ' MB' : '';
+    $('voiceInstallComponents').querySelectorAll('button').forEach(button => button.disabled = voiceInstalling);
+    $('voiceInstallEssentials').disabled = voiceInstalling;
+    if (voiceInstalling) voiceInstallTimer = setTimeout(refreshVoiceInstallation, 800);
+    else if (wasInstalling) {
+      await verifyAudioDependencies();
+      await refreshVoiceStatus();
+    }
+  } catch (err) {
+    $('voiceInstallProgress').hidden = false;
+    $('voiceInstallMessage').textContent = err.message;
+    if (voiceInstalling) voiceInstallTimer = setTimeout(refreshVoiceInstallation, 2000);
+  }
+}
+
+async function beginVoiceInstallation(plan) {
+  if (voiceInstalling) return;
+  const size = plan.download_mb ? ' Download estimado de ' + plan.download_mb + ' MB.' : '';
+  if (!window.confirm('Instalar ' + plan.component + ' nesta Victorique?' + size)) return;
+  voiceInstalling = true;
+  try {
+    await api('/api/voice/installation', {method:'POST', body:{component:plan.asset, authorized:true}});
+    await refreshVoiceInstallation();
+  } catch (err) {
+    voiceInstalling = false;
+    toast(err.message, 'error');
+    await refreshVoiceInstallation();
+  }
+}
+
+async function verifyAudioDependencies() {
+  const box = $('voiceDependencies');
+  const grid = $('voiceInstallComponents');
+  if (!grid.children.length) grid.textContent = 'Verificando componentes…';
+  try {
+    const report = await api('/api/voice/diagnostics');
+    const setup = $('voiceInstallEssentials');
+    const essentials = report.plans.filter(plan => ['omnivoice', 'whisper'].includes(plan.asset) && !plan.ok);
+    setup.hidden = essentials.length < 2;
+    setup.disabled = voiceInstalling;
+    setup.onclick = () => beginVoiceInstallation({component:'OmniVoice e Faster Whisper', asset:'essentials'});
+    box.replaceChildren();
+    for (const row of report.components) {
+      const p = document.createElement('p');
+      p.textContent = (row.ok ? '✓ ' : '⚠ ') + row.name + ' — ' + row.detail;
+      box.append(p);
+    }
+    grid.replaceChildren(...report.plans.map(plan => {
+      const card = document.createElement('article');
+      card.className = 'voice-component';
+      card.dataset.ready = String(plan.ok);
+      const title = document.createElement('strong');
+      title.textContent = plan.component;
+      const note = document.createElement('p');
+      note.textContent = plan.note;
+      const status = document.createElement('small');
+      status.textContent = plan.ok ? 'Instalado' : plan.download_mb ? 'Download de aproximadamente ' + plan.download_mb + ' MB' : 'Disponível para instalar';
+      const source = document.createElement('a');
+      source.href = plan.source;
+      source.target = '_blank';
+      source.rel = 'noopener noreferrer';
+      source.textContent = 'Fonte do componente';
+      card.append(title, status, note, source);
+      if (!plan.ok) {
+        const install = document.createElement('button');
+        install.type = 'button';
+        install.className = 'btn btn-primary btn-sm';
+        install.textContent = 'Instalar ' + plan.component;
+        install.disabled = voiceInstalling;
+        install.onclick = () => beginVoiceInstallation(plan);
+        card.append(install);
+      }
+      return card;
+    }));
+  } catch(err) {
+    box.textContent = err.message;
+    if (!grid.children.length) grid.textContent = err.message;
+  }
 }
 
 async function initVoice() {
+  initVoiceTabs();
   const button = $('vicVoiceGenerate');
-  const player = $('vicVoicePlayer');
-  button.onclick = async () => {
-    button.disabled = true;
-    const message = $('vicVoiceMessage');
-    message.textContent = 'Gerando a voz no computador…';
-    try {
-      const response = await fetch('/api/tts/audio', { method: 'POST',
-        headers: {'Content-Type':'application/json'}, body: JSON.stringify({
-          text: $('vicVoiceText').value.trim(), language: $('vicVoiceLang').value, emotion: $('vicVoiceEmotion').value
-        }) });
-      if (!response.ok) {
-        let detail = 'Verifique o texto e a disponibilidade do motor de voz.';
-        try { detail = (await response.json()).detail || detail; } catch (_) { /* not JSON */ }
-        throw new Error(detail);
-      }
-      const previous = player.src;
-      player.src = URL.createObjectURL(await response.blob());
-      if (previous.startsWith('blob:')) URL.revokeObjectURL(previous);
-      message.textContent = 'Áudio pronto para reprodução.';
-      await player.play().catch(() => {});
-    } catch (err) { message.textContent = err.message; }
-    finally { button.disabled = false; }
+  const message = $('vicVoiceMessage');
+  $('voiceGoInstall').onclick = () => $('voiceTabInstall').click();
+  $('voiceVolume').oninput = event => {
+    const volume = Number(event.target.value);
+    $('voiceVolumeValue').textContent = Math.round(volume * 100) + '%';
+    $('voiceOmniAudio').volume = volume;
+    $('vicVoicePlayer').volume = volume;
   };
+  $('voiceOmniPreview').onclick = async () => {
+    omniPreviewBusy = true;
+    $('voiceOmniPreview').disabled = true;
+    message.textContent = 'Gerando prévia com o OmniVoice…';
+    try {
+      const audio = await api('/api/voice/omnivoice/preview', {method:'POST', responseType:'blob', body:{
+        text:$('vicVoiceText').value.trim(), language:$('vicVoiceLang').value
+      }});
+      if (voicePreviewUrl) URL.revokeObjectURL(voicePreviewUrl);
+      const player = $('voiceOmniAudio');
+      voicePreviewUrl = URL.createObjectURL(audio);
+      player.src = voicePreviewUrl;
+      player.volume = Number($('voiceVolume').value);
+      player.hidden = false;
+      message.textContent = 'Prévia do OmniVoice pronta.';
+    } catch (err) { message.textContent = err.message; }
+    finally {
+      omniPreviewBusy = false;
+      $('voiceOmniPreview').disabled = !omniAvailable;
+    }
+  };
+  $('voiceUseOmni').onclick = async () => {
+    $('voiceRouting').value = 'omnivoice';
+    fillVoiceIdentities();
+    $('voiceIdentity').value = 'omnivoice-local';
+    if (await persistAudioConfiguration()) message.textContent = 'OmniVoice selecionado para a síntese.';
+  };
+  const upload = $('voiceTestUpload');
+  $('voiceTestFile').onchange = event => upload.disabled = !sttAvailable || !event.target.files.length || voiceUploadBusy;
+  upload.onclick = async () => {
+    const file = $('voiceTestFile').files[0];
+    if (!file) return;
+    const result = $('voiceTestResult');
+    if (file.size > 16 * 1024**2) {
+      result.textContent = 'O arquivo excede 16 MiB.';
+      return;
+    }
+    voiceUploadBusy = true;
+    upload.disabled = true;
+    result.textContent = 'Transcrevendo localmente…';
+    const form = new FormData();
+    form.append('file', file);
+    form.append('language', $('voiceRecognitionLanguage').value);
+    form.append('model', $('voiceWhisperModel').value);
+    try {
+      const transcript = await api('/api/stt/upload-audio', {method:'POST', body:form});
+      result.textContent = transcript.text || 'Nenhuma fala detectada.';
+    } catch (err) { result.textContent = err.message; }
+    finally {
+      voiceUploadBusy = false;
+      upload.disabled = !sttAvailable || !$('voiceTestFile').files.length;
+    }
+  };
+  button.onclick = async () => {
+    try {
+      await audioConfigUpdates;
+      const text = $('vicVoiceText').value.trim();
+      const voice = voiceSelection({ language: $('vicVoiceLang').value, emotion: $('vicVoiceEmotion').value });
+      await api('/api/tts/speak', { method: 'POST', body: { text, voice, async_: true } });
+      message.textContent = 'Fala enviada para a fila.';
+      trackVoicePlayback();
+    } catch (err) { message.textContent = err.message; }
+  };
+  $('vicVoiceTranslate').onclick = async () => {
+    const preview = $('vicVoiceTranslate');
+    preview.disabled = true;
+    try {
+      const result = await api('/api/voice/translate-japanese', { method: 'POST', body: { text: $('vicVoiceText').value.trim() } });
+      message.textContent = result.text;
+    } catch (err) { message.textContent = err.message; }
+    finally { preview.disabled = false; }
+  };
+  $('voicePlaybackControls').querySelectorAll('[data-voice-action]').forEach(control => {
+    control.onclick = async () => {
+      try {
+        await api('/api/tts/control/' + control.dataset.voiceAction, {method: 'POST'});
+        if (control.dataset.voiceAction === 'replay') trackVoicePlayback();
+      } catch (err) { toast(err.message, 'error'); }
+    };
+  });
+  $('voiceClearCache').onclick = async () => {
+    try { await api('/api/voice/cache/clear', {method: 'POST'}); toast('Cache de voz limpo.'); }
+    catch (err) { toast(err.message, 'error'); }
+  };
+  $('btnVoiceCancel').onclick = cancelVoiceRecording;
+  // Explicit hold-to-talk, or start/stop clicks when that option is disabled.
+  btnVoiceListen.addEventListener('pointerdown', event => {
+    if (!$('voicePushToTalk').checked || recording || recordStarting) return;
+    pointerPressAt = performance.now();
+    btnVoiceListen.setPointerCapture(event.pointerId);
+    startVoiceRecording();
+  });
+  btnVoiceListen.addEventListener('pointerup', () => {
+    if (pointerPressAt && $('voicePushToTalk').checked) stopVoiceRecording();
+  });
+  btnVoiceListen.addEventListener('pointercancel', cancelVoiceRecording);
   try {
-    const [tts, stt] = await Promise.all([api('/api/tts/status'), api('/api/stt/status')]);
+    const [tts, stt, choices, config] = await Promise.all([api('/api/tts/status'), api('/api/stt/status'), api('/api/stt/devices'), api('/api/voice/settings')]);
     ttsAvailable = tts.available === true;
+    spontaneousVoiceEnabled = tts.spontaneous_enabled === true;
+    const demo = $('vicVoicePlayer');
+    demo.hidden = !tts.demo_available;
+    if (tts.demo_available) demo.src = '/api/tts/demo';
     sttAvailable = stt.available === true;
-    micAvailable = !!stt.microphone_available;
-    btnVoiceListen.hidden = !(sttAvailable && micAvailable);
-    $('voiceStatus').innerHTML =
-      `Leitura em voz alta: <strong>${ttsAvailable ? 'disponível' : 'indisponível'}</strong><br>` +
-      `Ditado pelo microfone: <strong>${sttAvailable && micAvailable ? 'disponível' : 'indisponível'}</strong>` +
-      (sttAvailable && !micAvailable ? ' (microfone não encontrado — instale o PyAudio)' : '');
-    document.querySelectorAll('.btn-speak').forEach(b => { b.hidden = !ttsAvailable; });
+    micAvailable = !!stt.microphone_available || choices.devices.some(d => d.input);
+    choices.devices.forEach(device => {
+      if (device.input) $('voiceMic').add(new Option(device.name, String(device.id)));
+      if (device.output) $('voiceOutput').add(new Option(device.name, String(device.id)));
+    });
+    choices.models.filter(name => name !== 'configured').forEach(name => $('voiceWhisperModel').add(new Option(name, name)));
+    await initVoiceProfiles();
+    initAudioConfiguration(config);
+    await refreshVoiceStatus();
+    setInterval(() => {
+      if (document.querySelector('.settings-section[data-section="voice"]').classList.contains('active')) refreshVoiceStatus().catch(() => {});
+    }, 6000);
   } catch (err) {
     console.error('Voice init failed', err);
     btnVoiceListen.hidden = true;
   }
+  refreshVoiceActivity();
+  setInterval(refreshVoiceActivity, 250);
 }
 
-async function toggleVoiceListen() {
-  if (!sttAvailable) { toast('Ditado indisponível.', 'error'); return; }
-  btnVoiceListen.classList.add('listening');
-  visual.listening = true;
+function showRecording(value) {
+  btnVoiceListen.classList.toggle('listening', value);
+  $('btnVoiceCancel').hidden = !value && !recordingAbort;
+  visual.listening = value;
   noteActivity();
   refreshVisualState();
-  btnVoiceListen.title = 'Ouvindo… fale agora';
+  btnVoiceListen.title = value ? 'Parar gravação' : 'Ditar pelo microfone';
+}
+
+async function startVoiceRecording() {
+  if (!sttAvailable || recording || recordStarting || recordingAbort) return;
+  if (isGenerating || visual.voicePlaying || !$('vicVoicePlayer').paused || !$('voiceOmniAudio').paused) {
+    toast('Aguarde a resposta ou pare a reprodução antes de gravar.', 'error');
+    return;
+  }
+  recordStarting = true;
+  cancelRequested = false;
+  stopRequested = false;
   try {
-    const data = await api('/api/stt/listen', {
-      method: 'POST',
-      body: { timeout: 5, phrase_time_limit: 15 },
+    const mic = $('voiceMic').value;
+    const result = await api('/api/stt/recording/start', {method: 'POST', body: {
+      device: mic === '' ? null : Number(mic), language: $('voiceRecognitionLanguage').value,
+      model: $('voiceWhisperModel').value
+    }});
+    recording = result.id;
+    showRecording(true);
+    if (cancelRequested) await cancelVoiceRecording();
+    else if (stopRequested) await stopVoiceRecording();
+    else recordTimer = setTimeout(stopVoiceRecording, 59000);
+  } catch (err) { toast(err.message, 'error'); }
+  finally { recordStarting = false; }
+}
+
+async function stopVoiceRecording() {
+  if (!recording) { if (recordStarting) stopRequested = true; return; }
+  const id = recording;
+  recording = null;
+  clearTimeout(recordTimer);
+  recordingAbort = new AbortController();
+  showRecording(false);
+  try {
+    const data = await api('/api/stt/recording/' + id + '/stop', {
+      method: 'POST', body: { retain: !diagnosticRecording && $('voiceRetain').checked }, signal: recordingAbort.signal
     });
-    if (data.status === 'ok' && data.text) {
-      chatInput.value = (chatInput.value ? chatInput.value + ' ' : '') + data.text;
-      autoGrow();
-      updateSendState();
-      chatInput.focus();
-    } else {
-      toast('Nenhuma fala detectada.', 'error');
+    if (diagnosticRecording) {
+      $('voiceTestResult').textContent = data.status === 'ok' && data.text?.trim() ? 'Transcrição: ' + data.text : 'Nenhuma fala reconhecida. A gravação foi descartada.';
+      return;
     }
+    if (data.status !== 'ok' || !data.text?.trim()) { toast('Nenhuma fala detectada.', 'error'); return; }
+    const hadDraft = Boolean(chatInput.value.trim());
+    chatInput.value = (chatInput.value ? chatInput.value + ' ' : '') + data.text;
+    autoGrow();
+    updateSendState();
+    chatInput.focus();
+    if ($('voiceAutoSubmit').checked && !hadDraft && !isGenerating && !pendingAttachments.length) await sendMessage();
   } catch (err) {
-    toast(`Erro no ditado: ${err.message}`, 'error');
+    if (err.name !== 'AbortError') { if (diagnosticRecording) $('voiceTestResult').textContent = err.message; else toast('Erro no ditado: ' + err.message, 'error'); }
   } finally {
-    btnVoiceListen.classList.remove('listening');
-    visual.listening = false;
-    refreshVisualState();
-    btnVoiceListen.title = 'Ditar pelo microfone';
+    recordingAbort = null;
+    if (diagnosticRecording) finishRecognitionDiagnostic();
+    showRecording(false);
   }
 }
 
-async function speakText(text) {
+async function cancelVoiceRecording() {
+  cancelRequested = true;
+  clearTimeout(recordTimer);
+  if (recordingAbort) recordingAbort.abort();
+  if (recording) {
+    const id = recording;
+    recording = null;
+    try { await api('/api/stt/recording/' + id + '/cancel', {method: 'POST'}); }
+    catch (err) { toast(err.message, 'error'); }
+  }
+  if (diagnosticRecording) finishRecognitionDiagnostic();
+  pointerPressAt = 0;
+  showRecording(false);
+}
+
+async function toggleVoiceListen(event) {
+  // Ignore the click that finishes a pointer-initiated start/hold.
+  if (pointerPressAt) { pointerPressAt = 0; return; }
+  if (recording) return stopVoiceRecording();
+  return startVoiceRecording();
+}
+
+async function speakText(text, emotion = 'normal') {
+  await audioConfigUpdates;
   if (!ttsAvailable) { toast('Leitura em voz alta indisponível.', 'error'); return; }
   try {
-    const data = await api('/api/tts/speak', { method: 'POST', body: { text, async_: true } });
-    if (data.status !== 'speaking_async') toast('Leitura em voz alta indisponível.', 'error');
-    else markSpeaking(text);
-  } catch (err) {
-    toast(`Erro na leitura: ${err.message}`, 'error');
-  }
+    const data = await api('/api/tts/speak', { method: 'POST', body: { text, async_: true, voice: voiceSelection({emotion}) } });
+    if (data.status === 'speaking_async') trackVoicePlayback();
+  } catch (err) { toast('Erro na leitura: ' + err.message, 'error'); }
 }
 
 async function loadModels() {
@@ -930,14 +1679,46 @@ async function checkCodexInstalled() {
 }
 
 function updateModeUi() {
-  const isCloud = currentBackend === 'claude-code' || currentBackend === 'codex';
+  const isCloud = ['claude-code', 'codex', 'api'].includes(currentBackend);
   // llama-cpp-server is the same local engine as llama-cpp in the selector.
   $('modeSelect').value = currentBackend === 'llama-cpp-server' ? 'llama-cpp' : (currentBackend || 'llama-cpp');
   const badge = $('claudeBadge');
   badge.hidden = !isCloud;
   const company = currentBackend === 'codex' ? 'OpenAI' : 'Anthropic';
-  badge.textContent = `Dados enviados à ${company}`;
-  badge.title = `Neste modo as mensagens são processadas pela ${company}, não no seu computador.`;
+  badge.textContent = currentBackend === 'api' ? 'Usando a API configurada' : `Dados enviados à ${company}`;
+  badge.title = currentBackend === 'api' ? 'O chat envia mensagens ao endpoint configurado.' : `Mensagens processadas pela ${company}.`;
+}
+
+async function initModelProvider() {
+  const url = $('providerUrl'), model = $('providerModel'), key = $('providerKey');
+  const tools = $('providerTools'), status = $('providerStatus');
+  const save = $('providerSave'), clear = $('providerClearKey');
+  function fill(current) {
+    url.value = current.url;
+    model.value = current.model;
+    tools.checked = current.tools;
+    key.value = '';
+    key.placeholder = current.has_key ? 'Chave protegida neste Windows' : 'Opcional para APIs sem chave';
+    clear.hidden = !current.has_key;
+  }
+  async function update(removeKey = false) {
+    const body = {url: url.value, model: model.value, tools: tools.checked};
+    if (removeKey || key.value.trim()) body.key = removeKey ? '' : key.value.trim();
+    save.disabled = clear.disabled = true;
+    try {
+      fill(await api('/api/model-provider', {method: 'PUT', body}));
+      status.textContent = 'Configuração salva. Selecione API personalizada no chat para usá-la.';
+      await checkHealth();
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      save.disabled = clear.disabled = false;
+    }
+  }
+  save.onclick = () => update();
+  clear.onclick = () => update(true);
+  try { fill(await api('/api/model-provider')); }
+  catch (error) { status.textContent = error.message; }
 }
 
 // ----------------- Profiles -----------------
@@ -1412,10 +2193,15 @@ async function switchConversation(convId) {
     messagesList.innerHTML = '';
     setEmptyState(false);
 
+    let userMessageId = '';
+    const unfinished = data.messages.at(-1);
     data.messages.forEach(m => {
+      if (m.role === 'user') userMessageId = m.id;
       if (m.role === 'user' || m.role === 'assistant') {
         renderMessage(m.role, m.content, m.sources, {
           reasoning: m.reasoning, reasoningSeconds: m.reasoning_seconds, attachments: m.attachments,
+          toolTrace: m.tool_trace, userMessageId,
+          unfinished: m.role === 'user' && m.id === unfinished?.id,
         });
       }
     });
@@ -1430,14 +2216,31 @@ async function switchConversation(convId) {
 }
 
 // ----------------- Messaging & Streaming -----------------
-async function sendMessage() {
-  const text = chatInput.value.trim();
-  if (isGenerating) return;
-  if (pendingAttachments.some(a => a.status === 'uploading')) {
+let replayingTurn = false;
+
+async function replayTurn(messageId, replacement) {
+  if (!messageId || !currentConversationId || isGenerating || replayingTurn) return;
+  replayingTurn = true;
+  try {
+    const replay = await api(`/api/conversations/${currentConversationId}/fork-turn/${messageId}`, { method: 'POST' });
+    await switchConversation(replay.conversation_id);
+    await sendMessage({ ...replay, message: replacement ?? replay.message });
+  } catch (err) {
+    toast(`Falha ao repetir a mensagem: ${err.message}`, 'error');
+  } finally {
+    replayingTurn = false;
+  }
+}
+
+async function sendMessage(replay = null) {
+  await audioConfigUpdates;
+  if (isGenerating || (replayingTurn && !replay)) return;
+  const text = (replay ? replay.message : chatInput.value).trim();
+  if (!replay && pendingAttachments.some(a => a.status === 'uploading')) {
     toast('Espere os anexos terminarem de subir.');
     return;
   }
-  const sentAttachments = pendingAttachments.filter(a => a.status === 'ready');
+  const sentAttachments = replay ? replay.attachments : pendingAttachments.filter(a => a.status === 'ready');
   if (!text && !sentAttachments.length) return;
 
   if (!currentConversationId) {
@@ -1458,13 +2261,15 @@ async function sendMessage() {
     }
   }
 
-  chatInput.value = '';
-  autoGrow();
+  if (!replay) {
+    chatInput.value = '';
+    autoGrow();
+    pendingAttachments = [];
+    renderAttachTray();
+  }
   setEmptyState(false);
-  pendingAttachments = [];
-  renderAttachTray();
 
-  renderMessage('user', text, null, {
+  const userMsgEl = renderMessage('user', text, null, {
     attachments: sentAttachments.map(a => ({ id: a.id, name: a.name, kind: a.kind, size: a.size, url: a.url })),
   });
   const assistantMsgEl = renderMessage('assistant', '');
@@ -1473,6 +2278,7 @@ async function sendMessage() {
   const bubble = assistantMsgEl.querySelector('.message-bubble');
   bubble.innerHTML = `<span class="thinking">${PIPE_SVG}${escape(activeProfileName())} está pensando…</span>`;
 
+  const thoughtPanel = createThoughtPanel(body, bubble);
   const toolDetails = document.createElement('details');
   toolDetails.className = 'tool-events';
   toolDetails.hidden = true;
@@ -1480,10 +2286,11 @@ async function sendMessage() {
   const toolBox = document.createElement('div');
   toolBox.className = 'tool-list';
   toolDetails.appendChild(toolBox);
-  body.insertBefore(toolDetails, bubble);
+  thoughtPanel.appendChild(toolDetails);
   const citationsContainer = document.createElement('div');
   citationsContainer.className = 'citations-box';
   body.insertBefore(citationsContainer, body.querySelector('.msg-actions'));
+  const observeTokens = window.ChatMetrics.tokens(body);
 
   isGenerating = true;
   visual.generating = true;
@@ -1497,24 +2304,36 @@ async function sendMessage() {
   let reasoningBox = null;  // raciocínio interno do modelo
   let thoughtBox = null;    // Pensamento profundo, na voz dela
   let aborted = false;
-  const deepThinking = !!prefs.deep_thinking;
+  const phase = document.createElement('div');
+  phase.className = 'chat-turn-metrics';
+  phase.setAttribute('role', 'status');
+  phase.textContent = 'Preparando resposta…';
+  body.insertBefore(phase, body.querySelector('.msg-actions'));
+  const turnBody = {
+    model: currentBackend === 'ollama' ? selectedModel || undefined : undefined,
+    backend: currentBackend || undefined,
+    project_id: currentProjectId,
+    personality_id: currentPersonalityId,
+    enable_rag: prefs.enable_rag !== false,
+    deep_thinking: !!prefs.deep_thinking,
+    reasoning_level: prefs.reasoning_level || 'medium',
+    conversation_language: $('voiceConversationLanguage').value,
+    voice: voiceSelection(),
+    auto_web: prefs.auto_web === true,
+    ...replay?.turn,
+    conversation_id: currentConversationId,
+    message: text,
+    attachments: sentAttachments.map(a => a.id),
+  };
+  let failed = false;
+  let completed = false;
 
   try {
     const response = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: activeAbortController.signal,
-      body: JSON.stringify({
-        conversation_id: currentConversationId,
-        message: text,
-        attachments: sentAttachments.map(a => a.id),
-        model: currentBackend === 'ollama' ? selectedModel || undefined : undefined,
-        backend: currentBackend || undefined,
-        project_id: currentProjectId,
-        personality_id: currentPersonalityId,
-        enable_rag: prefs.enable_rag !== false,
-        deep_thinking: deepThinking,
-      })
+      body: JSON.stringify(turnBody)
     });
 
     if (!response.ok) {
@@ -1548,8 +2367,20 @@ async function sendMessage() {
           console.error('SSE JSON error', e, block);
           continue;
         }
+        observeTokens(data);
 
-        if (data.type === 'meta') {
+        if (data.type === 'user_message') {
+          userMsgEl.dataset.userMessageId = data.message_id;
+          assistantMsgEl.dataset.userMessageId = data.message_id;
+          bindMessageActions(userMsgEl, () => text);
+        } else if (data.type === 'phase') {
+          phase.textContent = ({
+            preparing: 'Preparando resposta…',
+            loading_model: 'Carregando modelo…',
+            searching: 'Pesquisando na web…',
+            generating: 'Aguardando o modelo…',
+          })[data.phase] || '';
+        } else if (data.type === 'meta') {
           if (data.conversation_id) currentConversationId = data.conversation_id;
         } else if (data.type === 'sources') {
           renderCitations(citationsContainer, data.data || []);
@@ -1587,19 +2418,26 @@ async function sendMessage() {
           );
           checkPendingAuthorizations(true);
         } else if (data.type === 'reasoning') {
+          phase.textContent = 'Raciocinando…';
           // Never part of the answer. data.voice = her own thought (Pensamento
           // profundo), shown like DeepSeek; otherwise the model's internal one.
           if (data.voice) {
             if (!thoughtBox) {
               thoughtBox = createThoughtBox(true, { live: true });
-              body.insertBefore(thoughtBox.el, toolDetails);
+              thoughtPanel.insertBefore(thoughtBox.el, toolDetails);
+              thoughtPanel.hidden = false;
+              thoughtPanel.open = true;
               if (bubble.querySelector('.thinking')) bubble.innerHTML = '';
             }
             thoughtBox.append(data.content || '');
           } else {
             if (!reasoningBox) {
               reasoningBox = createThoughtBox(false);
-              body.insertBefore(reasoningBox.el, toolDetails);
+              thoughtPanel.insertBefore(reasoningBox.el, toolDetails);
+              thoughtPanel.hidden = false;
+            }
+            if (data.deep) {
+              reasoningBox.el.classList.add('requested-reasoning');
             }
             reasoningBox.append(data.content || '');
           }
@@ -1607,20 +2445,24 @@ async function sendMessage() {
         } else if (data.type === 'notice') {
           appendToolEvent(toolBox, `${data.message}`, 'tool-event-notice');
         } else if (data.type === 'avatar') {
+          if (data.expression) assistantMsgEl.dataset.voiceEmotion = data.expression;
           sendMascotSignal({ expression: data.expression || null, gesture: data.gesture || null });
         } else if (data.type === 'token') {
+          phase.textContent = 'Gerando resposta…';
           if (thoughtBox) thoughtBox.setLive(false);
           if (!visual.streaming) { visual.streaming = true; refreshVisualState(); }
           accumulated += data.content || '';
           bubble.innerHTML = md(accumulated);
           scrollToBottom(true);
         } else if (data.type === 'error') {
+          failed = true;
           const errBox = document.createElement('div');
           errBox.className = 'stream-error';
           errBox.textContent = `Erro do modelo: ${data.message}`;
           markVisualError();
           body.insertBefore(errBox, citationsContainer);
         } else if (data.type === 'done') {
+          completed = true;
           if (thoughtBox) thoughtBox.finish(data.reasoning_seconds);
           refreshOrganizerIfOpen();
           if (window.VictoriqueLibrary) window.VictoriqueLibrary.notifyActivity();
@@ -1630,6 +2472,7 @@ async function sendMessage() {
         }
       }
     }
+    if (!completed && !failed) throw new Error('A conexão terminou antes de concluir a resposta.');
   } catch (err) {
     if (err.name === 'AbortError') {
       aborted = true;
@@ -1639,6 +2482,7 @@ async function sendMessage() {
       note.textContent = 'Resposta interrompida.';
       body.insertBefore(note, citationsContainer);
     } else {
+      failed = true;
       bubble.innerHTML = `<p class="text-danger">Erro de comunicação: ${escape(err.message)}</p>`;
       markVisualError();
     }
@@ -1647,7 +2491,7 @@ async function sendMessage() {
     visual.generating = false;
     visual.streaming = false;
     if (thoughtBox) thoughtBox.setLive(false);
-    if (accumulated && prefs.tts_speak_responses && ttsAvailable) markSpeaking(accumulated);
+    if (accumulated && audioConfig?.auto_play && ttsAvailable) trackVoicePlayback();
     refreshVisualState();
     if (accumulated && !aborted) tellMascotReply(accumulated);
     activeAbortController = null;
@@ -1659,8 +2503,18 @@ async function sendMessage() {
       errBox.textContent = 'O modelo não respondeu. Confira se o motor do modo escolhido está rodando (status no canto inferior esquerdo).';
       body.insertBefore(errBox, citationsContainer);
     }
+    phase.remove();
     enhanceCodeBlocks(bubble);
-    bindMessageActions(assistantMsgEl, () => accumulated);
+    bindMessageActions(assistantMsgEl, () => accumulated, failed ? async () => {
+      if (assistantMsgEl.dataset.userMessageId) return replayTurn(assistantMsgEl.dataset.userMessageId);
+      if (currentConversationId !== turnBody.conversation_id || isGenerating) return;
+      const saved = await api(`/api/conversations/${currentConversationId}/messages`).catch(() => null);
+      const last = saved?.messages.at(-1);
+      if (last?.role === 'user' && last.content === text) return replayTurn(last.id);
+      userMsgEl.remove();
+      assistantMsgEl.remove();
+      await sendMessage({ message: text, attachments: sentAttachments, turn: turnBody });
+    } : null);
     btnSend.hidden = false;
     btnStop.hidden = true;
     updateSendState();
@@ -1682,8 +2536,10 @@ function abortGeneration(silent = false) {
   }
 }
 
-function renderMessage(role, content, sources = null, { reasoning = '', reasoningSeconds = null, attachments = null } = {}) {
+function renderMessage(role, content, sources = null, { reasoning = '', reasoningSeconds = null, attachments = null, toolTrace = null, userMessageId = '', unfinished = false } = {}) {
   const msg = document.createElement('div');
+  msg.dataset.userMessageId = userMessageId;
+  if (unfinished) msg.dataset.unfinished = 'true';
   msg.className = `message ${role}`;
   const bubble = document.createElement('div');
   bubble.className = 'message-bubble';
@@ -1702,8 +2558,23 @@ function renderMessage(role, content, sources = null, { reasoning = '', reasonin
     const body = document.createElement('div');
     body.className = 'msg-body';
     bubble.innerHTML = md(content || '');
-    if (reasoning) body.appendChild(createThoughtBox(true, { text: reasoning, seconds: reasoningSeconds }).el);
     body.appendChild(bubble);
+    if (reasoning || toolTrace?.length) {
+      const panel = createThoughtPanel(body, bubble);
+      panel.hidden = false;
+      if (reasoning) panel.appendChild(createThoughtBox(true, { text: reasoning, seconds: reasoningSeconds }).el);
+      if (toolTrace?.length) {
+        const list = document.createElement('div');
+        list.className = 'tool-events tool-list';
+        toolTrace.forEach(event => {
+          const line = document.createElement('div');
+          line.className = 'tool-event';
+          line.textContent = `${event.tool} · ${event.status}`;
+          list.appendChild(line);
+        });
+        panel.appendChild(list);
+      }
+    }
     if (sources && sources.length > 0) {
       const box = document.createElement('div');
       box.className = 'citations-box';
@@ -1717,14 +2588,15 @@ function renderMessage(role, content, sources = null, { reasoning = '', reasonin
   }
 
   messagesList.appendChild(msg);
-  if (content) bindMessageActions(msg, () => content);
+  if (content || userMessageId) bindMessageActions(msg, () => content);
   scrollToBottom();
   return msg;
 }
 
-function bindMessageActions(msg, getText) {
+function bindMessageActions(msg, getText, retry = null) {
   const actions = msg.querySelector('.msg-actions');
-  if (!actions || !getText()) return;
+  if (!actions) return;
+  const messageId = msg.dataset.userMessageId;
   actions.innerHTML = '';
   const add = (name, title, handler, extraClass = '') => {
     const b = document.createElement('button');
@@ -1737,13 +2609,49 @@ function bindMessageActions(msg, getText) {
     actions.appendChild(b);
     return b;
   };
-  add('copy', 'Copiar', (b) => copyText(getText(), b));
+  if (getText()) add('copy', 'Copiar', (b) => copyText(getText(), b));
   if (msg.classList.contains('user')) {
-    add('pencil', 'Editar e reenviar', () => setPrompt(getText()));
+    if (messageId) add('pencil', 'Editar em nova versão', () => editChatMessage(msg, messageId, getText()));
+    if (messageId && msg.dataset.unfinished === 'true') add('undo', 'Tentar novamente', () => replayTurn(messageId));
   } else {
-    const speak = add('volume', 'Ler em voz alta', () => speakText(getText()), 'btn-speak');
-    speak.hidden = !ttsAvailable;
+    if (retry || messageId) add('undo', retry ? 'Tentar novamente' : 'Regenerar resposta',
+      retry || (() => replayTurn(messageId)));
+    if (getText()) {
+      const speak = add('volume', 'Ler em voz alta', () => speakText(getText(), msg.dataset.voiceEmotion || 'normal'), 'btn-speak');
+      speak.hidden = !ttsAvailable;
+    }
   }
+}
+
+function editChatMessage(msg, messageId, text) {
+  if (isGenerating || replayingTurn || msg.querySelector('.message-editor')) return;
+  const form = document.createElement('form');
+  form.className = 'message-editor';
+  const input = document.createElement('textarea');
+  input.value = text;
+  input.setAttribute('aria-label', 'Editar mensagem');
+  const submit = document.createElement('button');
+  submit.type = 'submit';
+  submit.className = 'btn btn-primary btn-sm';
+  submit.textContent = 'Enviar versão';
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'btn btn-secondary btn-sm';
+  cancel.textContent = 'Cancelar';
+  cancel.onclick = () => form.remove();
+  form.append(input, submit, cancel);
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (isGenerating || replayingTurn) return;
+    if (!input.value.trim() && !msg.querySelector('.msg-attachments')) {
+      input.focus();
+      return;
+    }
+    form.remove();
+    replayTurn(messageId, input.value.trim());
+  };
+  msg.appendChild(form);
+  input.focus();
 }
 
 function enhanceCodeBlocks(bubble) {
@@ -1767,6 +2675,8 @@ function appendToolEvent(container, text, className) {
   const details = container.closest('details');
   if (details) {
     details.hidden = false;
+    const panel = details.closest('.thought-panel');
+    if (panel) panel.hidden = false;
     const calls = container.querySelectorAll('.tool-event-running').length;
     const summary = details.querySelector('.tool-summary');
     if (summary) {
@@ -1782,6 +2692,19 @@ function appendToolEvent(container, text, className) {
 function renderCitations(container, sources) {
   container.innerHTML = '';
   (sources || []).forEach(s => {
+    if (s.url) {
+      let url;
+      try { url = new URL(s.url); } catch (_) { return; }
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+      const link = document.createElement('a');
+      link.className = 'citation-pill';
+      link.href = url.href;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = s.title || url.hostname;
+      container.appendChild(link);
+      return;
+    }
     const pill = document.createElement('span');
     pill.className = 'citation-pill';
     const page = s.page ? `pág. ${s.page}` : 'página não informada';
@@ -2538,28 +3461,54 @@ const STATE_LABELS = {
 const ERROR_HOLD_MS = 60000;
 const visual = {
   state: null, generating: false, streaming: false, listening: false,
-  speakingUntil: 0, errorAt: 0, lastActivity: Date.now(),
+  baseState: null, audio: {}, voicePlaying: false, errorAt: 0, lastActivity: Date.now(),
 };
 const mascot = { running: false, active: false };
 
-function computeVisualState() {
+function computeBaseState() {
   const now = Date.now();
-  if (visual.listening) return 'ouvindo';
-  if (visual.generating && !visual.streaming) return 'pensando';
-  if (visual.streaming || visual.speakingUntil > now) return 'falando';
+  if (visual.generating) return 'pensando';
   if (visual.errorAt && now - visual.errorAt < ERROR_HOLD_MS) return 'erro';
   const idleMs = (prefs.idle_minutes || 5) * 60000;
   if (now - visual.lastActivity > idleMs) return 'dormindo';
   return 'acordada';
 }
 
+function computeVisualState() {
+  if (visual.listening || visual.audio.listening) return 'ouvindo';
+  if (visual.audio.playing) return 'falando';
+  if (visual.audio.transcribing || visual.audio.translating) return 'pensando';
+  return computeBaseState();
+}
+
 function refreshVisualState() {
+  const base = computeBaseState();
+  if (base !== visual.baseState) {
+    visual.baseState = base;
+    sendMascotSignal({state: base});
+  }
   const state = computeVisualState();
   if (state === visual.state) return;
   visual.state = state;
   $('vicStatus').dataset.state = state;
   $('vicState').textContent = STATE_LABELS[state];
-  sendMascotSignal({ state });
+}
+
+let refreshingVoiceActivity = false;
+async function refreshVoiceActivity() {
+  if (refreshingVoiceActivity) return;
+  refreshingVoiceActivity = true;
+  try {
+    visual.audio = await api('/api/voice/activity');
+    visual.voicePlaying = visual.audio.playing === true;
+  } catch (_) {
+    visual.audio = {};
+    visual.voicePlaying = false;
+  } finally {
+    refreshingVoiceActivity = false;
+    window.ChatMetrics.voice($('chatVoiceActivity'), visual.audio);
+    refreshVisualState();
+  }
 }
 
 function sendMascotSignal(body) {
@@ -2585,12 +3534,27 @@ function markVisualError() {
   refreshVisualState();
 }
 
-// The server speaks in the background; estimate how long (about 14 chars/s).
-function markSpeaking(text) {
-  const seconds = Math.min(90, Math.max(2, String(text).length / 14));
-  visual.speakingUntil = Date.now() + seconds * 1000;
-  refreshVisualState();
-  setTimeout(refreshVisualState, seconds * 1000 + 50);
+let trackingVoicePlayback = false;
+async function trackVoicePlayback() {
+  if (trackingVoicePlayback) return;
+  trackingVoicePlayback = true;
+  try {
+    for (;;) {
+      const status = await api('/api/tts/status');
+      await refreshVoiceActivity();
+      if (!status.pending) {
+        if (status.last_error && status.last_error.code !== 'cancelled') toast(status.last_error.message, 'error');
+        if (status.notice) toast(status.notice);
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+  } catch {
+    // A closed local server ends the playback animation.
+  } finally {
+    trackingVoicePlayback = false;
+    refreshVoiceActivity();
+  }
 }
 
 async function loadMascotStatus() {
@@ -2768,10 +3732,10 @@ function lifeTextHtml(text) {
 }
 
 function speakLife(event) {
-  markSpeaking(event.text);
-  if (prefs.life_voice && ttsAvailable) {
+  if (spontaneousVoiceEnabled && ttsAvailable) {
     const spoken = event.text.replace(/\*[^*]*\*/g, ' ').replace(/\s+/g, ' ').trim();
-    if (spoken) api('/api/tts/speak', { method: 'POST', body: { text: spoken, async_: true } }).catch(() => {});
+    if (spoken) api('/api/tts/speak', { method: 'POST', body: { text: spoken, async_: true, spontaneous: true, voice: voiceSelection() } })
+      .then(trackVoicePlayback).catch(() => {});
   }
 }
 

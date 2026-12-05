@@ -50,36 +50,57 @@ def test_prompt_states_real_mode():
     claude = personality_manager.build_system_prompt(profile, mode="claude-code")
     local = personality_manager.build_system_prompt(profile, mode="local")
     assert "Claude Code" in claude
-    assert "localmente" not in claude
-    assert "localmente" in local
+    assert "Runs locally." not in claude
+    assert "Runs locally." in local
 
 
 def test_persona_keeps_work_quality_rules():
     text = personality_manager.get_personality("victorique")["system_instructions"]
-    assert "tédio" in text
-    assert "inventa" in text
+    assert "Complete tasks precisely." in text
+    assert "Admit uncertainty." in text
 
 
-def test_persona_v2_has_her_voice_and_examples():
+def test_factory_voice_retains_character_with_much_less_text():
     from app.core import victorique_persona as vp
     text = vp.VICTORIQUE_INSTRUCTIONS
-    for marker in ("Fonte da Sabedoria", "fragmentos do caos".upper(), "cachimbo", "Hmph", "EXEMPLOS"):
-        assert marker.lower() in text.lower(), marker
-    # The voice never costs the work or honesty.
-    assert "nunca recusa" in text.lower() and "não inventa" in text.lower()
+    for marker in ("Victorique de Blois", "dry wit", "library tower", "pipe", "Deduce from clues"):
+        assert marker in text
+    assert len(text) < len(vp.LEGACY_V2_INSTRUCTIONS) / 10
 
 
 def test_style_sliders_do_not_impose_a_polite_temperament():
-    profile = personality_manager.get_personality("victorique")
+    profile = personality_manager.factory_profile("victorique")
     prompt = personality_manager.build_system_prompt(profile, mode="local")
-    assert "profissional, educado" not in prompt and "cordialidade" not in prompt
-    assert "a personalidade vence" in prompt
+    assert "dry wit" in prompt and "No emoji" in prompt
+    customized = personality_manager.build_system_prompt({**profile, "emoji_level": 2})
+    assert "Rare emoji" in customized and "No emoji" not in customized
 
 
 def test_claude_mode_keeps_the_persona_voice():
     profile = personality_manager.get_personality("victorique")
     prompt = personality_manager.build_system_prompt(profile, mode="claude-code")
-    assert "VOZ NO CLAUDE CODE" in prompt and "Victorique" in prompt
+    assert "Claude Code via Anthropic." in prompt and "Keep Victorique's voice." in prompt
+
+
+def test_v2_migration_keeps_personal_style_settings():
+    from app.core import victorique_persona as vp
+    before = personality_manager.get_personality("victorique")
+    try:
+        with get_connection() as conn:
+            conn.execute(
+                "UPDATE personalities SET system_instructions = ?, tone = 'Meu tom', emoji_level = 2 "
+                "WHERE id = 'victorique'", (vp.LEGACY_V2_INSTRUCTIONS,),
+            )
+        init_db()
+        upgraded = personality_manager.get_personality("victorique")
+        assert upgraded["system_instructions"] == vp.VICTORIQUE_INSTRUCTIONS
+        assert upgraded["tone"] == "Meu tom" and upgraded["emoji_level"] == 2
+    finally:
+        with get_connection() as conn:
+            conn.execute(
+                "UPDATE personalities SET system_instructions = ?, tone = ?, emoji_level = ? WHERE id = 'victorique'",
+                (before["system_instructions"], before["tone"], before["emoji_level"]),
+            )
 
 
 def test_unedited_legacy_profile_is_upgraded_but_edited_one_is_kept():

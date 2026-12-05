@@ -395,7 +395,7 @@ def test_routes_map_errors(client, library):
     3. `hidden` fica verdadeiro;
     4. porta 2, 1 e 0;
     5. `"away"`.
-  
+
     `"door_out"` é o contrário.
 - Produces, em `sprite.py`: `door_image(frame: int, height: int) -> Image.Image`.
   - Pixel art com fundo transparente, altura `round(0.75 * height)`.

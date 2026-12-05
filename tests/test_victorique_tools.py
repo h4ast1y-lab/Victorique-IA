@@ -1,5 +1,4 @@
 """Ferramentas que o Claude Code usa para ler memórias e documentos da Victorique."""
-import httpx
 import pytest
 
 from app.claude_code import victorique_tools
@@ -35,28 +34,27 @@ async def test_buscar_memorias_respects_project():
 
 @pytest.mark.asyncio
 async def test_buscar_documentos_offline_returns_notice(monkeypatch):
-    async def offline(**kwargs):
-        raise httpx.ConnectError("sem conexão")
+    async def offline(*args, **kwargs):
+        raise RuntimeError("índice indisponível")
 
-    monkeypatch.setattr(victorique_tools.vector_store, "search", offline)
+    monkeypatch.setattr(victorique_tools, "retrieve", offline)
     result = await buscar_documentos({"consulta": "contrato"}, None)
     assert "indisponível" in _text(result)
 
 
 @pytest.mark.asyncio
 async def test_buscar_documentos_cites_title_and_page(monkeypatch):
-    async def fake_search(**kwargs):
-        return [{
-            "document_title": "Contrato de Aluguel",
+    async def fake_search(*args, **kwargs):
+        return {"excerpts": [{
+            "document": "Contrato de Aluguel",
             "page": 3,
-            "content": "O reajuste é anual.",
-            "score": 0.9,
-        }]
+            "excerpt": "O reajuste é anual.",
+        }], "next_offset": None}
 
-    monkeypatch.setattr(victorique_tools.vector_store, "search", fake_search)
+    monkeypatch.setattr(victorique_tools, "retrieve", fake_search)
     text = _text(await buscar_documentos({"consulta": "reajuste"}, None))
     assert "Contrato de Aluguel" in text
-    assert "página 3" in text
+    assert "p. 3" in text
     assert "O reajuste é anual." in text
 
 

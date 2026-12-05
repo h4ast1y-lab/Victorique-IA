@@ -65,9 +65,59 @@ def test_unclosed_thought_is_flushed_as_thought_on_finish():
 
 
 def test_instructions_ask_for_the_block_in_her_voice():
-    assert "<pensamento>" in DEEP_THINKING_INSTRUCTIONS
-    assert "</pensamento>" in DEEP_THINKING_INSTRUCTIONS
-    assert "primeira pessoa" in DEEP_THINKING_INSTRUCTIONS
+    assert "Do not recite or repeatedly review instructions" in DEEP_THINKING_INSTRUCTIONS
+
+
+async def test_length_limit_continues_the_response(monkeypatch):
+    from app.models.events import FinishReason
+
+    monkeypatch.setattr("app.core.assistant.context_builder.build_context", _fake_context)
+    requests = []
+    async def fake_stream(*args, **kwargs):
+        requests.append(list(kwargs["messages"]))
+        if len(requests) == 1:
+            yield "Primeira parte "
+            yield FinishReason("length")
+        else:
+            yield "e conclusão."
+            yield FinishReason("stop")
+    monkeypatch.setattr(ollama_client, "chat_stream", fake_stream)
+    conv = conversation_store.create_conversation(title="Continuação")
+    events = [json.loads(chunk.removeprefix("data: ").strip()) async for chunk in assistant_engine.chat_stream(
+        conversation_id=conv["id"], user_message="Conte uma história.", backend="ollama", enable_rag=False
+    )]
+    assert events[-1]["content"] == "Primeira parte e conclusão."
+    assert len(requests) == 2
+    assert requests[1][-2]["content"] == "Primeira parte "
+    conversation_store.delete_conversation(conv["id"])
+
+
+async def test_reasoning_budget_transitions_to_the_answer(monkeypatch):
+    from app.models.events import FinishReason, ReasoningDelta
+    from app.models.llama_cpp_server_client import llama_cpp_server
+
+    monkeypatch.setattr("app.core.assistant.context_builder.build_context", _fake_context)
+    monkeypatch.setattr(llama_cpp_server, "_available", True)
+    budgets = []
+    async def fake_stream(*args, **kwargs):
+        budgets.append(kwargs["reasoning_budget"])
+        if len(budgets) == 1:
+            yield ReasoningDelta("Uma consideração.")
+            yield FinishReason("reasoning_limit")
+        else:
+            yield "Resposta pronta."
+            yield FinishReason("stop")
+    monkeypatch.setattr(llama_cpp_server, "chat_stream", fake_stream)
+    conv = conversation_store.create_conversation(title="Raciocínio limitado")
+    try:
+        events = [json.loads(chunk.removeprefix("data: ").strip()) async for chunk in assistant_engine.chat_stream(
+            conversation_id=conv["id"], user_message="Explique.", backend="llama-cpp-server",
+            enable_rag=False, deep_thinking=True, reasoning_level="light",
+        )]
+        assert budgets == [128, 0]
+        assert events[-1]["content"] == "Resposta pronta."
+    finally:
+        conversation_store.delete_conversation(conv["id"])
 
 
 def test_reasoning_saved_and_returned_by_store():
@@ -90,7 +140,6 @@ async def test_local_turn_with_deep_thinking_emits_voice_reasoning(monkeypatch):
 
     async def fake_stream(*args, **kwargs):
         seen["system"] = kwargs.get("system_prompt", "")
-        yield ReasoningDelta("native reasoning in English")
         yield "<pensamento>Uma soma. Fácil"
         yield " demais.</pensamento>\n"
         yield "Dá 4."
@@ -107,9 +156,8 @@ async def test_local_turn_with_deep_thinking_emits_voice_reasoning(monkeypatch):
     reasoning = [e for e in events if e["type"] == "reasoning"]
     assert "".join(e["content"] for e in reasoning) == "Uma soma. Fácil demais."
     assert all(e.get("voice") for e in reasoning)
-    assert "native" not in json.dumps(reasoning)
     assert "".join(e["content"] for e in events if e["type"] == "token") == "Dá 4."
-    assert "<pensamento>" in seen["system"]
+    assert "Do not recite or repeatedly review instructions" in seen["system"]
     done = events[-1]
     assert done["type"] == "done" and done["content"] == "Dá 4."
     assert done["reasoning_seconds"] >= 0
@@ -117,6 +165,19 @@ async def test_local_turn_with_deep_thinking_emits_voice_reasoning(monkeypatch):
     assert saved["content"] == "Dá 4."
     assert saved["reasoning"] == "Uma soma. Fácil demais."
     conversation_store.delete_conversation(conv["id"])
+
+
+def test_deep_thinking_prefers_native_reasoning_and_discards_duplicate_reflection():
+    from app.core.avatar_protocol import AvatarControlParser
+    from app.core.deep_thinking import ThoughtRouter
+
+    router = ThoughtRouter(True)
+    router.new_block(AvatarControlParser())
+    assert router.native("Raciocínio") == [{"type": "reasoning", "content": "Raciocínio", "deep": True}]
+    events, pieces = router.feed("<pensamento>Duplicado</pensamento>Resultado.")
+    rest, tail = router.finish_block()
+    assert all(event["type"] != "reasoning" for event in events + rest)
+    assert "".join(pieces + tail) == "Resultado."
 
 
 @pytest.mark.asyncio

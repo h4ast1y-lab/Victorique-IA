@@ -318,6 +318,8 @@ class DesktopMascot:
     def _handle(self, kind: str, payload: Any, now: float) -> None:
         if kind == "state":
             self.brain.set_app_state(str(payload))
+        elif kind == "audio":
+            self.brain.set_audio_state(payload, now)
         elif kind == "avatar":
             if payload.get("expression"):
                 self.brain.set_expression(payload["expression"], now)
@@ -359,7 +361,6 @@ class DesktopMascot:
             stay = min(90.0, 30.0 + len(text) * 0.12)
         bubble = Bubble(text=text, tag=tag, case_title=(case or {}).get("titulo"), buttons=buttons)
         self.shown = Shown(bubble, "life", now + stay, event)
-        self.brain.talk(len(text) / 14.0, now)
         expression = LIFE_EXPRESSIONS.get(category)
         if expression:
             self.brain.set_expression(expression, now, hold=12.0)
@@ -373,7 +374,6 @@ class DesktopMascot:
             excerpt = excerpt[:REPLY_CHARS].rsplit(" ", 1)[0] + "…"
         bubble = Bubble(text=excerpt, tag="respondeu", buttons=(Button("open", "Abrir a conversa", True),))
         self.shown = Shown(bubble, "reply", now + 25.0)
-        self.brain.talk(min(5.0, len(excerpt) / 14.0), now)
         self._last_frame = None
 
     def _note(self, text: str, now: float, seconds: float = 4.0) -> None:

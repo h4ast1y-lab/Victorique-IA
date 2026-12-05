@@ -87,6 +87,14 @@ def frame_count(anim: str) -> int:
     return len(_atlas.data["anims"][anim]["frames"])
 
 
+@lru_cache(maxsize=1)
+def has_mouth_frames() -> bool:
+    try:
+        return frame_count("talk") >= 3
+    except (KeyError, OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
 def facing_of(anim: str) -> str:
     """Which way the drawing faces: left, right or front."""
     return _atlas.data["anims"][anim]["facing"]

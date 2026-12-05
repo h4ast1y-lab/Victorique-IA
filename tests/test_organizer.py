@@ -22,9 +22,8 @@ def area(tmp_path, monkeypatch):
     monkeypatch.setattr(organizer, "LOG_PATH", tmp_path / "log" / "operations.json")
     root = tmp_path / "biblioteca"
     root.mkdir()
-    path_guard.add_authorized_directory(str(root))
-    yield root
-    path_guard.authorized_dirs = [d for d in path_guard.authorized_dirs if d != root.resolve()]
+    monkeypatch.setattr(path_guard, "authorized_dirs", [root.resolve()])
+    return root
 
 
 def _book(folder: Path, name: str, text: str = "x") -> Path:

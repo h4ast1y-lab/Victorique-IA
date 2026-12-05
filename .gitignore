@@ -6,6 +6,7 @@
 # --- Ambientes virtuais Python (NÃO subir ao GitHub) ---
 .venv/
 .venv-voice/
+.venv-stt/
 venv/
 env/
 ENV/
@@ -109,6 +110,20 @@ htmlcov/
 .superpowers/
 # Launcher gerado (scripts/build_launcher.py)
 /Victorique.exe
+
+# Pesos, gravações e binários de voz locais
+*.exe
+*.dll
+*.db
+*.db-*
+*.sqlite*
+*.wav
+*.flac
+*.mp3
+*.m4a
+*.ogg
+*.webm
+*.rvq
 
 # --- Sprites novos (imagens geradas e saídas intermediárias) ---
 sprites_novos/gerado/

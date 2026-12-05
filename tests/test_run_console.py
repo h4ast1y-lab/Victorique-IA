@@ -29,6 +29,32 @@ def test_a_real_console_is_left_alone(monkeypatch):
     assert sys.stdout is before
 
 
+def test_run_starts_local_services_before_waiting_for_interface(monkeypatch):
+    from types import SimpleNamespace
+    from app.spotify.watcher import spotify_watcher
+
+    steps = []
+
+    def start_backend():
+        steps.append("backend")
+
+    def stop_loop(_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sys, "argv", ["run.py", "--server"])
+    monkeypatch.delenv("VICTORIQUE_RESTART_LOCAL_SERVERS", raising=False)
+    monkeypatch.setattr(run, "_load_dotenv", lambda: None)
+    monkeypatch.setattr(run, "saved_backend", lambda: "codex")
+    monkeypatch.setattr(run, "run_backend", start_backend)
+    monkeypatch.setattr(run, "threading", SimpleNamespace(Thread=lambda target, daemon: SimpleNamespace(start=target)))
+    monkeypatch.setattr(run, "ensure_ollama_running", lambda: steps.append("ollama"))
+    monkeypatch.setattr(run, "wait_for_backend", lambda url, timeout: steps.append("ping") or True)
+    monkeypatch.setattr(run.time, "sleep", stop_loop)
+    monkeypatch.setattr(spotify_watcher, "start", lambda: None)
+    run.main()
+    assert steps == ["backend", "ollama", "ping"]
+
+
 @pytest.mark.parametrize("replacement", [set(), {"222"}], ids=["serve", "tray-respawn"])
 def test_restart_ollama_waits_for_new_listener(monkeypatch, replacement):
     from app.models import windows_ports

@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import json
 from typing import Dict, Any, Callable, List, Optional
 
 from app.config import settings
@@ -12,6 +13,66 @@ from app.tools.office import create_document, edit_pdf, edit_spreadsheet, edit_w
 from app.tools.organizer import move_files, rename_file
 from app.tools.system_tools import calculate, get_system_info, get_system_metrics
 from app.tools.web_search import search_web, read_url
+from app.rag.retrieval import retrieve
+from app.tools.catalog import DISCOVER, DISCOVERY_SCHEMA
+
+
+_SHORT_DESCRIPTIONS = {
+    "search_history": "Find short excerpts in this chat history. Use when an earlier detail is missing.",
+    "search_documents": "Search indexed text. Empty query + document reads sequentially. Repeat with next_offset. Cite file and page.",
+    "list_directory": "List a directory.",
+    "read_file": "Read file text or matching passages. Word ¶n identifies paragraphs.",
+    "search_files": "Find files by name or pattern.",
+    "get_system_info": "Get computer and OS details.",
+    "get_system_metrics": "Measure CPU, RAM, GPU, VRAM and temperatures.",
+    "spotify_tocar": "Play an item on Spotify.",
+    "spotify_buscar": "Find Spotify items and their URIs.",
+    "spotify_fila": "Queue a Spotify track or episode.",
+    "spotify_controlar": "Control Spotify playback.",
+    "spotify_tocando": "Get current Spotify playback and queue.",
+    "write_file": "Write a text file.",
+    "edit_word": (
+        "Edit DOCX. Read ¶ indices first. Ops: replace(find,replace,count?), append_paragraph(text,style?), "
+        "append_heading(text,level), append_table(rows), insert_paragraph(text,before|after), "
+        "set_paragraph(index,text), delete_paragraph(index). Use original ¶ indices."
+    ),
+    "edit_spreadsheet": (
+        "Edit Excel/CSV. Ops: set_cells(sheet?,cells:{A1:value}), append_rows(sheet?,rows), "
+        "insert_rows(sheet?,at,rows), delete_rows(sheet?,start,count), add_sheet(name,rows?), "
+        "rename_sheet(sheet,new_name), delete_sheet(sheet)."
+    ),
+    "edit_pdf": (
+        "Edit PDF pages. Ops: keep_pages(pages:'1-3,5'), delete_pages(pages), rotate(pages?,degrees), "
+        "merge(paths), metadata(title?,author?). Create DOCX to rewrite PDF text."
+    ),
+    "create_document": "Create DOCX/PPTX from Markdown (# starts slides), XLSX/CSV from tables, or MD/TXT. Extension selects format.",
+    "create_directory": "Create a directory.",
+    "delete_file": "Move file or directory to reversible quarantine.",
+    "move_files": "Move items as a batch. Never overwrite destinations.",
+    "rename_file": "Rename in place without overwriting.",
+    "search_web": "Search the web.",
+    "read_url": "Read a public web page.",
+}
+_PARAMETER_HINTS = {
+    "path": "Full path.",
+    "url": "Public URL.",
+    "output_path": "Optional separate output file.",
+    "operations": "Ordered objects with op and its arguments.",
+    "start_page": "First page/section, 1-based. Default 1.",
+    "end_page": "Last page/section, inclusive. Default first + 2.",
+    "pedido": "Search text or Spotify URI.",
+}
+
+
+def _compact_parameters(parameters):
+    return {
+        **parameters,
+        "properties": {
+            name: {**prop, "description": _PARAMETER_HINTS[name]}
+            if name in _PARAMETER_HINTS and prop.get("description") else prop
+            for name, prop in parameters.get("properties", {}).items()
+        },
+    }
 
 
 def _tell_library(tool_name: str, params: Dict[str, Any]) -> None:
@@ -76,6 +137,29 @@ class ToolRegistry:
         self.tools[tool.name] = tool
 
     def _register_default_tools(self):
+        self.register(ToolDefinition(
+            name="search_documents",
+            description=(
+                "Find short passages across indexed documents and chat attachments. "
+                "Use precise keywords. Use an empty query with a document name to read it in batches. "
+                "Pass next_offset as offset with the same filters to continue. Cite document and page."
+            ),
+            category=ActionCategory.FREE,
+            func=retrieve,
+            parameters=_schema({
+                "query": {"type": "string"},
+                "document": {"type": "string"},
+                "page": {"type": "integer", "minimum": 1},
+                "offset": {"type": "integer", "minimum": 0},
+            }, required=["query"]),
+        ))
+        self.register(ToolDefinition(
+            name="search_history",
+            description="Find earlier messages in this conversation when details are missing.",
+            category=ActionCategory.FREE,
+            func=None,
+            parameters=_schema({"query": {"type": "string"}}, required=["query"]),
+        ))
         # Category 1: Free (acesso livre para leitura e exploração no computador)
         self.register(ToolDefinition(
             name="list_directory",
@@ -447,6 +531,27 @@ class ToolRegistry:
         except ValueError as e:
             return {"status": "error", "error": str(e)}
 
+        if name == "search_history":
+            import asyncio
+            from app.memory.conversation_store import conversation_store
+            conversation_id = (context or {}).get("conversation_id")
+            if not conversation_id:
+                return {"status": "error", "error": "Busca disponível somente na conversa atual."}
+            excerpts = await asyncio.to_thread(conversation_store.search_history, conversation_id, params["query"])
+            return {"status": "success", "result": {"excerpts": excerpts}}
+
+        if name == "search_documents":
+            scope = context or {}
+            try:
+                result = await tool.func(
+                    **params, project_id=scope.get("project_id"),
+                    conversation_id=scope.get("conversation_id"),
+                    include_library=scope.get("include_library", True),
+                )
+                return {"status": "success", "result": result}
+            except (ValueError, TypeError, OSError) as exc:
+                return {"status": "error", "error": str(exc)}
+
         resource_target = self._resource_target(params)
 
         if tool.needs_approval:
@@ -483,40 +588,36 @@ class ToolRegistry:
         params = action.get("payload", {})
         return await self._run_tool(tool, params)
 
-    def get_ollama_tools(self) -> List[Dict[str, Any]]:
-        """Tool schemas in the format expected by Ollama /api/chat."""
+    def tool_descriptions(self):
+        return {name: _SHORT_DESCRIPTIONS.get(name, tool.description) for name, tool in self.tools.items()}
+
+    def get_ollama_tools(self, names=None) -> List[Dict[str, Any]]:
+        """Compact schemas for the selected tools, in stable registration order."""
         tools = []
         for tool in self.tools.values():
-            description = tool.description
+            if names is not None and tool.name not in names:
+                continue
+            description = _SHORT_DESCRIPTIONS.get(tool.name, tool.description)
             if tool.needs_approval:
-                description += (
-                    " IMPORTANTE: esta ferramenta exige aprovação explícita do "
-                    "usuário; o resultado pode vir como 'requires_authorization'."
-                )
+                description += " Requires user approval."
             tools.append({
                 "type": "function",
                 "function": {
                     "name": tool.name,
                     "description": description,
-                    "parameters": tool.parameters,
+                    "parameters": _compact_parameters(tool.parameters),
                 },
             })
+        if names is not None and DISCOVER in names:
+            tools.append(DISCOVERY_SCHEMA)
         return tools
 
-    def get_tool_schemas_for_prompt(self) -> str:
-        """Fallback catalog used when the model cannot emit tool calls."""
-        lines = [
-            "FERRAMENTAS DISPONÍVEIS (o backend executa ferramentas pedidas pelo "
-            "modelo; ações protegidas sempre exigem aprovação explícita do usuário):"
-        ]
-        for t in self.tools.values():
-            req = (
-                "(Requer autorização explícita do usuário)"
-                if t.needs_approval
-                else "(Acesso livre, limitado aos diretórios autorizados)"
-            )
-            lines.append(f"- `{t.name}`: {t.description} {req}")
-        return "\n".join(lines)
+    def get_tool_schemas_for_prompt(self, names=None) -> str:
+        """Text representation for engines without native function calls."""
+        return 'For a tool call output only {"name":"tool","arguments":{}}. Available tools:\n' + "\n".join(
+            json.dumps(item["function"], ensure_ascii=False, separators=(",", ":"))
+            for item in self.get_ollama_tools(names)
+        )
 
 
 tool_registry = ToolRegistry()

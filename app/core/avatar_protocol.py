@@ -69,24 +69,17 @@ _MANIFEST = {
 }
 
 _CONTROL = re.compile(r"^\[(expression|gesture):([a-z][a-z0-9-]{0,31})\]")
+_INLINE_CONTROL = re.compile(r"\[(?:expression|gesture):[a-z][a-z0-9-]{0,31}\]")
 _STARTS = ("[expression:", "[gesture:")
 _MAX_CONTROL = 64
 
 
-AVATAR_INSTRUCTIONS = f"""\
-CONTROLE VISUAL DA VICTORIQUE:
-- Na resposta final ao usuário, escolha uma expressão visual e coloque exatamente um marcador oculto na primeira linha: [expression:ID].
-- IDs de expressão permitidos: {', '.join(EXPRESSIONS)}.
-- Opcionalmente, na linha seguinte, escolha um gesto breve com [gesture:ID].
-- IDs de gesto permitidos: {', '.join(GESTURES)}.
-- Depois dos marcadores, escreva a resposta normalmente. Não explique, repita nem coloque os marcadores em Markdown.
-- Use os controles somente na resposta final. Antes de chamar ferramentas, não emita marcador nem preâmbulo.
-- A expressão deve acompanhar o sentido real: concerned para preocupação, annoyed para irritação, happy para satisfação, embarrassed para elogio, focused para trabalho técnico, deduction ao concluir um raciocínio, confused quando o pedido for ambíguo ou algo não fizer sentido e neutral quando nenhuma outra se aplicar.
-- Gestos são raros. Use deduction apenas para uma conclusão importante, pipe ao refletir, page-turn ao consultar informação, tea em uma pausa tranquila e hair-adjust para leve constrangimento. A interface cuida sozinha de fala, escuta, sono e piscadas.
-Exemplo:
-[expression:skeptical]
-[gesture:page-turn]
-Ora, os fragmentos apontam para uma conclusão evidente."""
+AVATAR_INSTRUCTIONS = (
+    "Answer directly. Optional visual cues at the end: "
+    "[expression:ID] (happy, concerned, skeptical, focused, deduction, neutral) "
+    "and [gesture:ID] (pipe, tea, page-turn, deduction, hair-adjust). "
+    "Omit cues when unsure. Never explain them. Select cues after writing the answer."
+)
 
 
 _LEADING_CONTROLS = re.compile(r"^\s*(?:\[(?:expression|gesture):[a-z0-9-]{0,32}\][ \t]*\r?\n?\s*)+")
@@ -115,7 +108,7 @@ def avatar_manifest() -> Dict[str, object]:
 
 
 class AvatarControlParser:
-    """Remove up to one leading expression and gesture across arbitrary chunks."""
+    """Apply leading controls and suppress stray markers in streamed prose."""
 
     def __init__(self) -> None:
         self._buffer = ""
@@ -123,12 +116,13 @@ class AvatarControlParser:
         self._seen: set[str] = set()
         self._after_control = False
         self._discarding_control = False
+        self._inline_pending = ""
 
     def feed(self, text: str) -> Tuple[List[Dict[str, str]], List[str]]:
         if not text:
             return [], []
         if not self._accepting:
-            return [], [text]
+            return self._inline(text)
 
         if self._discarding_control:
             end_positions = [position for position in (text.find("]"), text.find("\n")) if position >= 0]
@@ -185,7 +179,9 @@ class AvatarControlParser:
                     self._buffer = ""
                     self._discarding_control = True
                     break
-                self._release(visible)
+                extra, chunks = self._release()
+                controls.extend(extra)
+                visible.extend(chunks)
                 break
             if "]" not in self._buffer and any(
                 start.startswith(self._buffer) or self._buffer.startswith(start)
@@ -198,11 +194,18 @@ class AvatarControlParser:
                 continue
             # A complete but malformed reserved control is ordinary visible
             # text unless it uses one of the protocol's reserved prefixes.
-            self._release(visible)
+            extra, chunks = self._release()
+            controls.extend(extra)
+            visible.extend(chunks)
 
         return controls, visible
 
     def finish(self) -> Tuple[List[Dict[str, str]], List[str]]:
+        if not self._accepting:
+            pending, self._inline_pending = self._inline_pending, ""
+            if pending and not any(pending.startswith(start) for start in _STARTS):
+                return [], [pending]
+            return [], []
         if not self._buffer:
             return [], []
         # Do not leak a truncated reserved marker into the answer. Anything
@@ -218,8 +221,30 @@ class AvatarControlParser:
         self._accepting = False
         return [], visible
 
-    def _release(self, visible: List[str]) -> None:
-        if self._buffer:
-            visible.append(self._buffer)
+    def _release(self) -> Tuple[List[Dict[str, str]], List[str]]:
+        controls, visible = self._inline(self._buffer)
         self._buffer = ""
         self._accepting = False
+        return controls, visible
+
+    def _inline(self, text: str) -> Tuple[List[Dict[str, str]], List[str]]:
+        text = self._inline_pending + text
+        self._inline_pending = ""
+        start = text.rfind("[")
+        if start >= 0:
+            tail = text[start:]
+            if len(tail) <= _MAX_CONTROL and "]" not in tail and "\n" not in tail and any(
+                prefix.startswith(tail) or tail.startswith(prefix) for prefix in _STARTS
+            ):
+                self._inline_pending = tail
+                text = text[:start]
+        controls = []
+        def remove(match):
+            kind, value = match.group()[1:-1].split(":", 1)
+            allowed = EXPRESSIONS if kind == "expression" else GESTURES
+            if kind not in self._seen and value in allowed:
+                self._seen.add(kind)
+                controls.append({"type": "avatar", kind: value})
+            return ""
+        visible = _INLINE_CONTROL.sub(remove, text)
+        return controls, [visible] if visible else []

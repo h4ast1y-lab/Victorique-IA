@@ -77,14 +77,14 @@ def test_victorique_factory_profile(client):
 
 
 def test_document_search_failure_does_not_break_the_turn(monkeypatch):
-    """Embeddings come from Ollama; when it is off the answer must still go out."""
+    """A failed document lookup must leave the chat usable."""
     import asyncio
     from app.core.context_builder import context_builder
 
-    async def boom(**_kwargs):
-        raise ConnectionError("Ollama offline")
+    async def boom(*_args, **_kwargs):
+        raise RuntimeError("índice indisponível")
 
-    monkeypatch.setattr("app.core.context_builder.vector_store.search", boom)
+    monkeypatch.setattr("app.core.context_builder.retrieve", boom)
     ctx = asyncio.run(context_builder.build_context("qual o prazo?", [], enable_rag=True))
     assert ctx["sources"] == [] and ctx["system_prompt"]
 

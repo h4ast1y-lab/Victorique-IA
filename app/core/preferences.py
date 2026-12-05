@@ -32,10 +32,12 @@ SCHEMA: Dict[str, tuple] = {
     "max_output_tokens": ("int", settings.max_output_tokens, (256, 16384)),
     "max_history_messages": ("int", settings.max_history_messages, (2, 100)),
     "enable_rag": ("bool", True, None),
+    "auto_web": ("bool", False, None),
     "claude_code_model": ("model", settings.claude_code_model, 80),
     "codex_model": ("model", settings.codex_model, 80),
     # Pensamento Profundo: she thinks out loud, in her voice, before answering.
     "deep_thinking": ("bool", False, None),
+    "reasoning_level": ("choice", "medium", ("light", "medium", "high", "maximum")),
     # Modo Turbo: writes and internet run without approval; deletes still ask.
     "turbo_mode": ("bool", settings.turbo_mode, None),
     # --- Voice ---
@@ -86,7 +88,7 @@ SCHEMA: Dict[str, tuple] = {
 
 # Preferences mirrored onto the live settings object.
 _LIVE = ("temperature", "max_context_tokens", "max_output_tokens", "max_history_messages",
-         "tts_speak_responses", "claude_code_model", "codex_model", "turbo_mode")
+         "claude_code_model", "codex_model", "turbo_mode")
 
 _MODEL_RE = re.compile(r"[A-Za-z0-9._:\-\[\]]*")
 
@@ -198,6 +200,9 @@ def apply_to_settings(prefs: Dict[str, Any] | None = None) -> None:
     prefs = prefs or load()
     for name in _LIVE:
         setattr(settings, name, prefs[name])
+    # Preserve the legacy autoplay preference until the new local audio settings load.
+    if not getattr(settings, "_audio_settings_managed", False):
+        settings.tts_speak_responses = prefs["tts_speak_responses"]
     settings.llama_cpp_n_ctx = prefs["max_context_tokens"]
     from app.models.llama_cpp_server_client import llama_cpp_server
     llama_cpp_server.set_n_ctx(prefs["max_context_tokens"])
