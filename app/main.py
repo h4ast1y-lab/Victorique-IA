@@ -30,6 +30,7 @@ from app.core.sse import sse_event
 from app.core.assistant import assistant_engine
 from app.core.backup import create_backup, list_backups, backup_path, restore_backup
 from app.models.ollama_client import ollama_client
+from app.models.llama_vision import OLLAMA_VISION_MODEL
 from app.models.api_client import ApiConfiguration, api_client
 from app.models.llama_cpp_client import llama_cpp_client
 from app.models.llama_cpp_server_client import llama_cpp_server
@@ -1208,6 +1209,16 @@ async def chat_endpoint(req: ChatRequest, request: Request):
     except chat_attachments.AttachmentError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    requested_backend, requested_model = backend, model
+    vision_routed = False
+    if backend in LLAMA_MODES and chat_attachments.images(files):
+        if llama_cpp_server.vision_projector is not None:
+            # The Python llama.cpp backend is text-only in Victorique.
+            backend = "llama-cpp-server"
+        elif ollama_client.local and await ollama_client.vision_capability(OLLAMA_VISION_MODEL) is True:
+            backend, model = "ollama", OLLAMA_VISION_MODEL
+            vision_routed = True
+
     async def prepare_events(lead):
         tts_engine.cancel_warmup()
         options = replace(selection.snapshot(backend, model), on_first_audio=lead.audio_ready)
@@ -1229,7 +1240,7 @@ async def chat_endpoint(req: ChatRequest, request: Request):
             "enable_rag", "deep_thinking", "reasoning_level", "conversation_language", "auto_web",
         })
         saved_turn.update(
-            backend=backend, model=model,
+            backend=requested_backend, model=requested_model,
             conversation_language=req.conversation_language or audio_settings.current.conversation_language,
             auto_web=req.auto_web if req.auto_web is not None else preferences.load()["auto_web"],
             voice={name: getattr(options, name) for name in SpeechSelection.model_fields},
@@ -1248,6 +1259,7 @@ async def chat_endpoint(req: ChatRequest, request: Request):
             conversation_language=req.conversation_language or audio_settings.current.conversation_language,
             managed_voice=True,
             turn_settings=saved_turn,
+            **({"routed_vision": True} if vision_routed else {}),
         )
         try:
             async with scheduler.inference_async("llm"), aclosing(agen):

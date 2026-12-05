@@ -6,6 +6,7 @@ from typing import AsyncGenerator, Dict, Any, Optional, List
 from app.memory.conversation_store import conversation_store
 from app.core.context_builder import context_builder
 from app.models.ollama_client import ollama_client
+from app.models.llama_vision import OLLAMA_VISION_MODEL
 from app.models.llama_cpp_client import llama_cpp_client
 from app.models.llama_cpp_server_client import llama_cpp_server
 from app.tools.registry import tool_registry
@@ -152,6 +153,8 @@ def _attach_to_last_user_message(messages: List[Dict[str, Any]], files: List[Dic
         # The history line "[anexos: ...]" is replaced by the full note.
         short = chat_attachments.history_note([chat_attachments.public(f) for f in files])
         content = (message.get("content") or "").replace(short, "").strip()
+        if not content and inline:
+            content = "Descreva a imagem anexada e destaque os detalhes relevantes."
         message["content"] = (content + "\n\n" + note).strip()
         if inline and backend_name in {"api", "llama-cpp-server"}:
             from app.core.attachments import image_base64
@@ -307,6 +310,7 @@ class AssistantEngine:
         conversation_language: str = "pt",
         managed_voice: bool = False,
         turn_settings: Optional[dict] = None,
+        routed_vision: bool = False,
     ) -> AsyncGenerator[str, None]:
         """
         Orchestrates one conversation turn and yields SSE JSON events:
@@ -439,11 +443,22 @@ class AssistantEngine:
         tool_trace: List[Dict[str, Any]] = []
 
         try:
+            vision_fallback = routed_vision
+            vision_unavailable = False
+            if backend_name == "ollama" and not routed_vision and chat_attachments.images(files):
+                vision_unavailable = await ollama_client.vision_capability(selected_model) is False
+                # Only the local service is eligible for an automatic model switch.
+                if (vision_unavailable and ollama_client.local and selected_model != OLLAMA_VISION_MODEL
+                        and await ollama_client.vision_capability(OLLAMA_VISION_MODEL) is True):
+                    selected_model = OLLAMA_VISION_MODEL
+                    vision_fallback = True
+                    vision_unavailable = False
             yield _event({
                 "type": "meta",
                 "conversation_id": conversation_id,
                 "model": selected_model,
                 "backend": backend_name,
+                **({"vision_fallback": True} if vision_fallback else {}),
             })
             if user_saved:
                 yield user_saved
@@ -489,9 +504,9 @@ class AssistantEngine:
                 if chat_attachments.images(files):
                     vision_error = None
                     if use_llama_cpp_server and (use_llama_cpp_lib or not llama_cpp_server.status()["image_enabled"]):
-                        vision_error = "Para analisar imagens no llama.cpp, selecione o servidor e configure um projetor multimodal (LLAMA_CPP_MMPROJ)."
-                    elif backend_name == "ollama" and await ollama_client.vision_capability(selected_model) is False:
-                        vision_error = "Esse modelo Ollama aceita apenas texto. Selecione um modelo com visão para analisar a imagem."
+                        vision_error = "O llama.cpp está sem projetor multimodal. Instale a opção Visão no llama.cpp ou deixe o Qwen visual qwen3.5:4b disponível no Ollama local."
+                    elif vision_unavailable:
+                        vision_error = "Esse modelo Ollama aceita apenas texto. Instale qwen3.5:4b ou selecione um modelo com visão."
                     if vision_error:
                         yield _event({"type": "error", "message": vision_error})
                         yield _event({"type": "done", "conversation_id": conversation_id, "content": ""})

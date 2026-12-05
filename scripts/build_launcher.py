@@ -34,7 +34,9 @@ def main() -> int:
 
     from app.core import avatar_photo
 
-    icon = avatar_photo.make_ico(avatar_photo.DEFAULT_PATH, avatar_photo.DEFAULT_ICO)
+    icon = avatar_photo.DEFAULT_ICO
+    if not icon.is_file():
+        icon = avatar_photo.make_ico(avatar_photo.DEFAULT_PATH, icon)
     print(f"[OK] Ícone: {icon}")
 
     with tempfile.TemporaryDirectory(prefix="victorique-build-") as tmp:

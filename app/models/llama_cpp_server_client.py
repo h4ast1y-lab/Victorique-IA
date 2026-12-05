@@ -28,6 +28,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Union
 import httpx
 
 from app.config import DATA_DIR
+from app.models.llama_vision import MODEL_NAME, PROJECTOR_NAME
 from app.models.events import ReasoningDelta, TokenUsage
 from app.models.llama_context import fit_chat_payload
 from app.models.windows_ports import listening_pids, stop_server_process
@@ -35,12 +36,21 @@ from app.models.windows_ports import listening_pids, stop_server_process
 logger = logging.getLogger("llama_cpp_server")
 
 # Caminho padrão da instalação local do llama.cpp.
-DEFAULT_LLAMA_CPP_DIR = Path(
-    os.environ.get("LLAMA_CPP_DIR", str(Path.home() / "llama.cpp"))
+_USER_LLAMA_CPP_DIR = Path.home() / "llama.cpp"
+_SETUP_LLAMA_CPP_DIR = DATA_DIR / "llama.cpp"
+_DEFAULT_RUNTIME_DIR = (
+    _SETUP_LLAMA_CPP_DIR
+    if not (_USER_LLAMA_CPP_DIR / "llama-server.exe").is_file()
+    and (_SETUP_LLAMA_CPP_DIR / "llama-server.exe").is_file()
+    else _USER_LLAMA_CPP_DIR
 )
+DEFAULT_LLAMA_CPP_DIR = Path(os.environ.get("LLAMA_CPP_DIR", str(_DEFAULT_RUNTIME_DIR)))
 DEFAULT_SERVER_EXE = DEFAULT_LLAMA_CPP_DIR / "llama-server.exe"
+_SETUP_MODELS = _SETUP_LLAMA_CPP_DIR / "models"
 DEFAULT_MODEL_PATH = (
-    DEFAULT_LLAMA_CPP_DIR / "models" / "Qwen_Qwen3.5-9B-IQ4_XS.gguf"
+    _SETUP_MODELS / MODEL_NAME
+    if (_SETUP_MODELS / MODEL_NAME).is_file()
+    else DEFAULT_LLAMA_CPP_DIR / "models" / MODEL_NAME
 )
 DEFAULT_PORT = int(os.environ.get("LLAMA_CPP_PORT", "8899"))
 DEFAULT_HOST = os.environ.get("LLAMA_CPP_HOST", "127.0.0.1")
@@ -134,6 +144,7 @@ class LlamaCppServerClient:
         transport: Optional[httpx.AsyncBaseTransport] = None,
         log_path: Optional[str | Path] = None,
         mmproj_path: Optional[str | Path] = None,
+        mmproj_on_gpu: bool = False,
     ):
         # Optional transport for tests (httpx.MockTransport).
         self._transport = transport
@@ -149,6 +160,7 @@ class LlamaCppServerClient:
         self.server_exe = Path(server_exe or DEFAULT_SERVER_EXE)
         self.model_path = Path(model_path or DEFAULT_MODEL_PATH)
         self.mmproj_path = Path(mmproj_path) if mmproj_path else None
+        self.mmproj_on_gpu = mmproj_on_gpu
         self.host = host
         self.port = port
         self.n_ctx = n_ctx
@@ -170,6 +182,17 @@ class LlamaCppServerClient:
     def base_url(self) -> str:
         return self._base_url
 
+    @property
+    def vision_projector(self) -> Path | None:
+        if self.mmproj_path is not None:
+            return self.mmproj_path if self.mmproj_path.is_file() else None
+        if self.model_path.name == MODEL_NAME and self.model_path.is_file():
+            for folder in (self.model_path.parent, _SETUP_MODELS):
+                candidate = folder / PROJECTOR_NAME
+                if candidate.is_file():
+                    return candidate
+        return None
+
     def status(self) -> dict:
         return {
             "available": self.available,
@@ -178,7 +201,7 @@ class LlamaCppServerClient:
             "server_exe_exists": self.server_exe.is_file(),
             "model_path": str(self.model_path),
             "model_exists": self.model_path.is_file(),
-            "image_enabled": bool(self.mmproj_path and self.mmproj_path.is_file()),
+            "image_enabled": self.vision_projector is not None,
             "host": self.host,
             "port": self.port,
             "n_ctx": self.n_ctx,
@@ -215,8 +238,11 @@ class LlamaCppServerClient:
             "--ctx-size", str(self.n_ctx),
             "--jinja",
         ]
-        if self.mmproj_path:
-            args.extend(("--mmproj", str(self.mmproj_path)))
+        projector = self.vision_projector
+        if projector is not None:
+            args.extend(("--mmproj", str(projector)))
+            if not self.mmproj_on_gpu:
+                args.append("--no-mmproj-offload")
         if str(self.n_gpu_layers).lower() != "auto":
             args.extend(("-ngl", str(self.n_gpu_layers)))
         return args
@@ -381,9 +407,8 @@ class LlamaCppServerClient:
             logger.error(self._init_error)
             return False
 
-        if self.mmproj_path and not self.mmproj_path.is_file():
-            self._init_error = f"Projetor multimodal não encontrado: {self.mmproj_path}"
-            return False
+        if self.mmproj_path and self.vision_projector is None:
+            logger.warning("Projetor multimodal não encontrado: %s. O servidor será iniciado em modo texto.", self.mmproj_path)
         args = self.build_args()
         logger.info("Iniciando llama-server: %s", " ".join(args))
 
@@ -663,6 +688,7 @@ llama_cpp_server = LlamaCppServerClient(
     server_exe=os.environ.get("LLAMA_CPP_SERVER_EXE"),
     model_path=os.environ.get("LLAMA_CPP_MODEL_PATH"),
     mmproj_path=os.environ.get("LLAMA_CPP_MMPROJ"),
+    mmproj_on_gpu=os.environ.get("LLAMA_CPP_MMPROJ_GPU") == "1",
     host=os.environ.get("LLAMA_CPP_HOST", DEFAULT_HOST),
     port=int(os.environ.get("LLAMA_CPP_PORT", str(DEFAULT_PORT))),
     n_ctx=int(os.environ.get("LLAMA_CPP_N_CTX", str(DEFAULT_N_CTX))),

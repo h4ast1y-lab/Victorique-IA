@@ -257,19 +257,20 @@ def prompt_note(rows: List[Dict[str, Any]], images_inline: bool = True) -> str:
     """Text that tells the model what came attached to the user's message."""
     if not rows:
         return ""
-    lines = ["[ANEXOS DESTA MENSAGEM — ficam só no chat, não estão em Documentos]"]
+    lines = ["[ANEXOS DESTA MENSAGEM]"]
     for row in rows:
-        path = path_of(row)
         if row["kind"] == "image":
-            seen = " (a imagem segue junto desta mensagem)" if images_inline else ""
-            lines.append(f"- Imagem: {row['name']}{seen}. Arquivo: {path}")
+            label = "anexada como imagem" if images_inline else "imagem indisponível neste motor"
+            lines.append(f"- Imagem: {row['name']} ({label}).")
         else:
-            lines.append(f"- Documento: {row['name']}. Caminho: {path}")
-    lines.append(
-        "Consulte o índice por palavras-chave ou página para responder sobre documentos anexados. "
-        "Os anexos ficam na pasta de dados do app, que é protegida: para mudar um documento, "
-        "edite-o e a versão nova irá para Documentos\\Victorique; o original no chat fica intacto."
-    )
+            lines.append(f"- Documento: {row['name']}. Caminho: {path_of(row)}")
+    if images_inline and any(row["kind"] == "image" for row in rows):
+        lines.append("Analise as imagens anexadas diretamente. Não deduza seu conteúdo pelo nome do arquivo.")
+    if any(row["kind"] == "document" for row in rows):
+        lines.append(
+            "Consulte o índice por palavras-chave ou página para responder sobre os documentos. "
+            "Para mudar um documento, edite-o e a versão nova irá para Documentos\\Victorique."
+        )
     return "\n".join(lines)
 
 

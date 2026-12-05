@@ -123,7 +123,7 @@ function setupEventListeners() {
   $('btnSaveProject').addEventListener('click', saveProject);
   $('btnSaveMemory').addEventListener('click', saveMemory);
 
-  $('btnCaptureScreen').addEventListener('click', captureChatScreen);
+  $('btnCaptureScreen')?.addEventListener('click', captureChatScreen);
   $('btnAttachChat').addEventListener('click', () => chatFileInput.click());
   chatFileInput.addEventListener('change', (e) => {
     addChatFiles(e.target.files);
@@ -131,10 +131,16 @@ function setupEventListeners() {
   });
   setupAttachmentDrop();
   chatInput.addEventListener('paste', (e) => {
-    const files = [...(e.clipboardData?.files || [])];
+    const clipboard = e.clipboardData;
+    let files = Array.from(clipboard?.files || []);
+    if (!files.length) {
+      files = Array.from(clipboard?.items || [])
+        .filter(item => item.kind === 'file')
+        .map(item => item.getAsFile()).filter(Boolean);
+    }
     if (!files.length) return;
     e.preventDefault();
-    addChatFiles(files.map(pastedName));
+    addChatFiles(files);
   });
   $('btnCloseLightbox').addEventListener('click', closeLightbox);
   $('imageLightbox').addEventListener('click', (e) => { if (e.target.id === 'imageLightbox') closeLightbox(); });
@@ -243,15 +249,21 @@ function formatBytes(n) {
 
 function pastedName(file) {
   // Screenshots arrive as "image.png": give them a readable, unique name.
-  if (!/^image\.(png|jpe?g|gif|webp|bmp)$/i.test(file.name || '')) return file;
+  const named = ATTACH_IMAGE_EXTS.includes(fileExt(file.name));
+  if (named && !/^image\./i.test(file.name)) return file;
+  const ext = named ? fileExt(file.name) : ({
+    'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp',
+    'image/gif': '.gif', 'image/bmp': '.bmp',
+  })[file.type];
+  if (!ext) return file;
   const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '');
-  const ext = fileExt(file.name) || '.png';
   try { return new File([file], `colado-${stamp}${ext}`, { type: file.type }); } catch (_) { return file; }
 }
 
 function addChatFiles(fileList) {
   const files = [...(fileList || [])];
-  for (const file of files) {
+  for (const original of files) {
+    const file = pastedName(original);
     if (pendingAttachments.length >= ATTACH_MAX) {
       toast(`No máximo ${ATTACH_MAX} anexos por mensagem.`, 'error');
       break;
@@ -2382,6 +2394,7 @@ async function sendMessage(replay = null) {
           })[data.phase] || '';
         } else if (data.type === 'meta') {
           if (data.conversation_id) currentConversationId = data.conversation_id;
+          if (data.vision_fallback) toast("Analisando a imagem com " + data.model + ".");
         } else if (data.type === 'sources') {
           renderCitations(citationsContainer, data.data || []);
         } else if (data.type === 'tool_call') {

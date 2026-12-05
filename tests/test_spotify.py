@@ -551,3 +551,22 @@ def test_lines_with_every_marker_filled_are_preferred():
         assert lines.pick("musica", {"musica": "Podcast X"}, [], bank)["fala"] == "Então é Podcast X agora."
     bank = {"retorno": ["Ah, {nome}, voltou depois de {minutos}."]}
     assert lines.pick("retorno", {"minutos": "uma hora"}, [], bank)["fala"] == "Ah, voltou depois de uma hora."
+
+async def test_music_uses_a_fresh_comment_or_stays_silent(monkeypatch):
+    def no_bank(*args, **kwargs):
+        pytest.fail("Comentário do Spotify não deve usar o banco")
+
+    async def offline(*args):
+        raise RuntimeError("modelo ocupado")
+
+    async def opinion(system, user, backend):
+        assert "Clair de Lune" in user
+        return '{"fala": "Clair de Lune parece um bom nome para uma pausa entre capítulos."}'
+
+    monkeypatch.setattr(lines, "pick", no_bank)
+    options = dict(category="musica", facts={"musica": "Clair de Lune", "artista": "Debussy"},
+                   recent=[], persona="", backend="ollama")
+    assert await generator.generate(**options, use_model=True, asker=offline) is None
+    assert await generator.generate(**options, use_model=False, asker=opinion) is None
+    event = await generator.generate(**options, use_model=True, asker=opinion)
+    assert event["fonte"] == "modelo" and "Clair de Lune" in event["fala"]

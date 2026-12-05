@@ -11,7 +11,7 @@ Assistente pessoal para Windows com chat, documentos, ferramentas, voz local e u
 
 ## Instalação
 
-Extraia o pacote no Windows e abra `Instalar.bat`. Escolha a pasta e clique em **Verificar** ou **Instalar / reparar**. O assistente procura um Python de 64 bits e o WebView2. Se faltarem, usa o WinGet para instalá-los. Também prepara o ambiente Python, verifica as bibliotecas e cria um atalho no menu Iniciar. A instalação do Ollama é opcional. Marque **Baixar modelo visual Qwen 3.5 4B** se quiser analisar imagens localmente. Essa opção instala o Ollama se faltar e baixa o modelo apenas se ele ainda não estiver no computador. Voz e outros modelos são configurados dentro da Victorique.
+Extraia o pacote no Windows e abra `Instalar.bat`. Escolha a pasta e clique em **Verificar** ou **Instalar / reparar**. O assistente procura um Python de 64 bits e o WebView2. Se faltarem, usa o WinGet para instalá-los. Também prepara o ambiente Python, verifica as bibliotecas e cria um atalho no menu Iniciar. A instalação do Ollama é opcional. Marque **Baixar modelo visual Qwen 3.5 4B** se quiser analisar imagens localmente. Essa opção instala o Ollama se faltar e baixa o modelo apenas se ele ainda não estiver no computador. A opção **Instalar llama.cpp para CPU** baixa e verifica o servidor oficial e suas bibliotecas. O GGUF é escolhido separadamente. Marque **Instalar visão no llama.cpp** para baixar o Qwen 3.5 9B e seu projetor verificados (até 6,5 GB). O assistente reaproveita o GGUF correspondente quando já está instalado. A opção **Instalar OmniVoice e seus pesos** prepara a voz portátil e baixa os arquivos que faltarem. Escolha o perfil de voz e os outros modelos dentro da Victorique.
 
 Em computadores sem WinGet, instale [Python](https://www.python.org/downloads/windows/) e [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/) pelos instaladores oficiais e execute a verificação novamente.
 
@@ -38,7 +38,7 @@ LLAMA_CPP_SERVER_EXE=C:\caminho\para\llama-server.exe
 LLAMA_CPP_MODEL_PATH=C:\caminho\para\modelo.gguf
 ```
 
-Sem esses valores, a Victorique procura o servidor em `llama.cpp` dentro da pasta do usuário e o modelo em `llama.cpp/models/Qwen_Qwen3.5-9B-IQ4_XS.gguf`. `LLAMA_CPP_DIR`, `LLAMA_CPP_N_CTX`, `LLAMA_CPP_N_GPU_LAYERS` e `ASSISTANT_LLAMA_CPP_AUTO_START` permitem ajustar diretório, contexto, camadas da GPU e inicialização. O tamanho de contexto salvo em Preferências também se aplica ao llama.cpp.
+Sem esses valores, a Victorique procura o servidor em `llama.cpp` dentro da pasta do usuário ou no diretório de dados instalado pelo assistente e o modelo em `llama.cpp/models/Qwen_Qwen3.5-9B-IQ4_XS.gguf`. `LLAMA_CPP_DIR`, `LLAMA_CPP_N_CTX`, `LLAMA_CPP_N_GPU_LAYERS` e `ASSISTANT_LLAMA_CPP_AUTO_START` permitem ajustar diretório, contexto, camadas da GPU e inicialização. O tamanho de contexto salvo em Preferências também se aplica ao llama.cpp.
 
 Outras formas de abrir:
 
@@ -63,7 +63,7 @@ Claude Code, Codex, APIs externas e ferramentas de internet podem enviar conteú
 
 Anexe, arraste ou cole uma imagem no chat. O botão de captura pede que você escolha uma janela ou tela, adiciona uma imagem à bandeja de anexos e encerra a captura. Revise a imagem e só então envie a pergunta. Na janela desktop sem o seletor de captura, use **Win + Shift + S** para recortar a área e **Ctrl + V** no campo da mensagem.
 
-Use Claude Code, Codex, um modelo Ollama com visão ou uma API compatível com imagens. No llama.cpp-server, configure `LLAMA_CPP_MMPROJ` no `.env` com o caminho para o projetor multimodal correspondente ao GGUF. Nos motores externos, o anexo é enviado ao provedor com o turno.
+Use Claude Code, Codex, um modelo Ollama com visão ou uma API compatível com imagens. Em uma instalação local do Ollama, se o modelo selecionado só aceitar texto e o Qwen 3.5 4B estiver instalado, a Victorique usa o Qwen para o turno com imagem. No llama.cpp-server, configure `LLAMA_CPP_MMPROJ` no `.env` com o caminho para o projetor multimodal correspondente ao GGUF. O projetor do Qwen 3.5 9B instalado pelo assistente é detectado automaticamente. O projetor roda na CPU por padrão. Para usar a GPU, configure `LLAMA_CPP_MMPROJ_GPU=1`. Se o llama.cpp estiver sem projetor, o turno com imagem pode ser enviado ao Qwen 3.5 4B do Ollama local, quando instalado. Nos motores externos, o anexo é enviado ao provedor com o turno.
 
 ## Documentos e histórico
 

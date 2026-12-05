@@ -164,9 +164,10 @@ class ContextBuilder:
             system_parts.append(
                 "Use the matching tool for requested work. "
                 "If a tool is missing, call discover_tools with the task or tool name. "
-                "Never invent results. Respect approval requests. For documents, refine the search or read more batches. "
-                "Cite file and page."
+                "Never invent results. Respect approval requests."
             )
+            if attachment_ids or sources:
+                system_parts.append("For indexed documents, refine the search or read more batches. Cite file and page.")
 
         # 6. Bounded visual controls for the desktop figure. They are parsed
         # out of the answer before transcript storage and speech.

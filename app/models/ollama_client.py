@@ -259,6 +259,8 @@ class OllamaClient:
         try:
             async with httpx.AsyncClient(timeout=2.0) as client:
                 response = await client.post(f"{self.base_url}/api/show", json={"model": model})
+            if response.status_code == 404:
+                return False
             capabilities = response.json().get("capabilities") if response.is_success else None
         except (httpx.RequestError, ValueError):
             return None
