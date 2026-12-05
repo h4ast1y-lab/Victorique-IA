@@ -1,0 +1,58 @@
+--- a/src/tts-server.h
++++ b/src/tts-server.h
+@@ -31,0 +32,2 @@
++#include <cstdlib>
++#include <cstring>
+@@ -48,0 +51 @@
++    int refinement_steps;
+@@ -175,0 +179,7 @@
++    yyjson_val * steps = yyjson_obj_get(root, "refinement_steps");
++    if (steps && (!yyjson_is_int(steps) || yyjson_get_sint(steps) < 1 || yyjson_get_sint(steps) > 128)) {
++        err = "'refinement_steps' must be an integer between 1 and 128";
++        yyjson_doc_free(doc);
++        return false;
++    }
++    req.refinement_steps = steps ? (int) yyjson_get_sint(steps) : 32;
+@@ -439,7 +449,12 @@
+-    // permissive CORS so a browser client can call the API directly.
+-    svr.set_default_headers({
+-        { "Access-Control-Allow-Origin", "*" }
+-    });
+-    svr.Options("/.*", [](const httplib::Request &, httplib::Response & res) {
+-        res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+-        res.set_header("Access-Control-Allow-Headers", "Content-Type");
++    const char * token = std::getenv("VICTORIQUE_OMNI_TOKEN");
++    if (!token || std::strlen(token) < 32 || cfg.host != "127.0.0.1") {
++        fprintf(stderr, "[Server] FATAL: local token and 127.0.0.1 required\n");
++        return 1;
++    }
++    const std::string expected = std::string("Bearer ") + token;
++    svr.set_pre_routing_handler([expected](const httplib::Request & req, httplib::Response & res) {
++        if (req.has_header("Origin") || req.get_header_value("Authorization") != expected) {
++            res.status = 403;
++            return httplib::Server::HandlerResponse::Handled;
++        }
++        return httplib::Server::HandlerResponse::Unhandled;
+--- a/tools/tts-server.cpp
++++ b/tools/tts-server.cpp
+@@ -15,0 +16 @@
++#include "utf8.h"
+@@ -55,0 +57,3 @@
++            "  --local-auth            Require local bearer token\n"
++            "  --steps <int>           Default refinement steps\n"
++            "  HTTP refinement_steps: per-request refinement\n"
+@@ -69,0 +74 @@
++    utf8_init(&argc, &argv);
+@@ -76,0 +82 @@
++    int           default_steps = 32;
+@@ -89,0 +96,5 @@
++        } else if (!std::strcmp(arg, "--local-auth")) {
++            // Always enforced by tts_server_run.
++        } else if (!std::strcmp(arg, "--steps") && i + 1 < argc) {
++            default_steps = std::atoi(argv[++i]);
++            if (default_steps < 1 || default_steps > 128) return 1;
+@@ -212 +223 @@
+-    be.synthesize = [ov, &lang](const tts_request & req, const tts_sink & sink, std::string & err) -> int {
++    be.synthesize = [ov, &lang, default_steps](const tts_request & req, const tts_sink & sink, std::string & err) -> int {
+@@ -247,0 +259 @@
++        p.mg_num_step = req.refinement_steps > 0 ? req.refinement_steps : default_steps;

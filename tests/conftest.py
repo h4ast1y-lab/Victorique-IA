@@ -80,9 +80,9 @@ def library(tmp_path, monkeypatch):
     ])
     monkeypatch.setenv("ASSISTANT_LIBRARY_DEFAULTS", "1")
     monkeypatch.delenv("ASSISTANT_AUTHORIZED_DIRS", raising=False)
-    before = list(path_guard.authorized_dirs)
+    # Keep the test independent of whether tmp_path lives under Documents.
+    monkeypatch.setattr(path_guard, "authorized_dirs", [])
+    monkeypatch.setattr(sections, "_authorized", [])
     activity.clear()
     yield {"home": home, "store": store, "root": tmp_path}
-    path_guard.authorized_dirs[:] = before
-    sections._authorized.clear()
     activity.clear()

@@ -80,6 +80,8 @@ COLUMN_MIGRATIONS = [
     ("conversations", "codex_thread_id", "TEXT"),
     # Images/documents sent with a user message (public metadata, no disk path).
     ("messages", "attachments_json", "TEXT"),
+    ("messages", "turn_json", "TEXT"),
+    ("chat_document_chunks", "embedding_json", "TEXT"),
 ]
 
 
@@ -164,6 +166,14 @@ def init_db():
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
     CREATE INDEX IF NOT EXISTS idx_chat_attachments_conv ON chat_attachments(conversation_id);
+
+    CREATE TABLE IF NOT EXISTS chat_document_chunks (
+        attachment_id TEXT NOT NULL REFERENCES chat_attachments(id) ON DELETE CASCADE,
+        chunk_index INTEGER NOT NULL,
+        page_number INTEGER NOT NULL,
+        content TEXT NOT NULL,
+        PRIMARY KEY(attachment_id, chunk_index)
+    );
 
     -- Long-term Persistent Memories
     CREATE TABLE IF NOT EXISTS memories (
@@ -285,6 +295,13 @@ def _upgrade_victorique(cur: sqlite3.Cursor, row: sqlite3.Row) -> None:
     from app.core import victorique_persona as vp
 
     if row["system_instructions"] not in vp.LEGACY_INSTRUCTIONS:
+        return
+    if row["system_instructions"] == vp.LEGACY_V2_INSTRUCTIONS:
+        cur.execute(
+            "UPDATE personalities SET system_instructions = ? WHERE id = ?",
+            (vp.VICTORIQUE_INSTRUCTIONS, vp.VICTORIQUE_ID),
+        )
+        logger.info("Perfil Victorique atualizado para a versão %s da persona.", vp.VICTORIQUE_VERSION)
         return
     style = vp.VICTORIQUE_STYLE
     cur.execute(

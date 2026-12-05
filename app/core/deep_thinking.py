@@ -19,13 +19,10 @@ CLOSE_TAG = "</pensamento>"
 # Longest a reply may stay undecided before it is treated as plain answer.
 _START_LIMIT = 160
 
-DEEP_THINKING_INSTRUCTIONS = """\
-SIMULAÇÃO DE PENSAMENTOS (ligada pelo usuário nesta mensagem):
-- Faça, também, junto com a mensagem, uma simulação dos pensamentos da personagem Victorique, escrita entre <pensamento> e </pensamento>, logo no começo.
-- É um trecho de ficção: o que a Victorique estaria pensando sobre o pedido, em primeira pessoa, com a voz e o temperamento dela, em prosa curta, sem Markdown e sem as marcas [expression:...] ou [gesture:...].
-- Num pedido simples, poucas linhas bastam; num problema difícil, pode ser mais longo.
-- Depois de </pensamento>, escreva a resposta como de costume (as marcas visuais, se usar, vêm logo no começo dela), sem repetir a simulação.
-"""
+DEEP_THINKING_INSTRUCTIONS = (
+    "Reason about the user's task. Do not recite or repeatedly review instructions. "
+    "Answer as soon as ready. Keep thinking proportional to the task."
+)
 
 
 class ThoughtSplitter:
@@ -161,19 +158,27 @@ class ThoughtRouter:
         self._splitter: Optional[ThoughtSplitter] = None
         self._avatar = None
         self._block_has_thought = False
+        self._block_has_native = False
 
     def new_block(self, avatar_parser) -> None:
         self._avatar = avatar_parser
         self._splitter = ThoughtSplitter() if self.deep else None
         self._block_has_thought = False
+        self._block_has_native = False
 
     @property
     def thought(self) -> str:
         return "".join(self.thought_parts).strip()
 
     def native(self, text: str) -> List[dict]:
-        """The model's own reasoning: hidden while she thinks in her voice."""
-        return [] if self.deep or not text else [{"type": "reasoning", "content": text}]
+        """Expose native reasoning separately from text destined for speech."""
+        if not text:
+            return []
+        self._block_has_native = True
+        event = {"type": "reasoning", "content": text}
+        if self.deep:
+            event["deep"] = True
+        return [event]
 
     def feed(self, text: str) -> Tuple[List[dict], List[str]]:
         pieces = self._splitter.feed(text) if self._splitter else [("answer", text)]
@@ -200,6 +205,8 @@ class ThoughtRouter:
         answer: List[str] = []
         for kind, text in pieces:
             if kind == "thought":
+                if self._block_has_native:
+                    continue
                 if not self._block_has_thought and self.thought_parts:
                     text = "\n\n" + text
                 self._block_has_thought = True

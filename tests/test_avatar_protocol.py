@@ -47,8 +47,15 @@ def test_unknown_leading_controls_are_hidden_but_nonleading_text_is_preserved():
 
     parser = AvatarControlParser()
     controls, text = parser.feed("Resposta [expression:happy]")
-    assert controls == []
-    assert "".join(text) == "Resposta [expression:happy]"
+    assert controls == [{"type": "avatar", "expression": "happy"}]
+    assert "".join(text).strip() == "Resposta"
+
+    parser = AvatarControlParser()
+    chunks = []
+    for fragment in ("Resposta [expr", "ession:happ", "y] e conclusão."):
+        _, text = parser.feed(fragment)
+        chunks.extend(text)
+    assert "".join(chunks) == "Resposta  e conclusão."
 
 
 def test_ordinary_brackets_are_not_swallowed():

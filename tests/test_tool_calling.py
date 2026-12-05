@@ -35,6 +35,49 @@ async def _collect(conversation_id, message):
     return events
 
 
+def test_initial_catalog_is_small_and_combines_needed_topics():
+    from app.tools.catalog import DISCOVER, for_turn
+
+    names = tool_registry.tools
+    assert for_turn("Bom dia! Tudo bem?", names) == set()
+    assert for_turn("Qual é o prazo desse contrato?", names, documents=True) == {
+        "search_documents", "read_file", DISCOVER,
+    }
+    assert for_turn("Confira a memória da GPU e pause a música no Spotify", names) >= {
+        "get_system_metrics", "spotify_controlar", DISCOVER,
+    }
+    assert for_turn("E agora?", names, previous={"calculate"}) == {"calculate", DISCOVER}
+
+
+@pytest.mark.asyncio
+async def test_discovery_adds_only_matching_tools_to_the_next_round(monkeypatch):
+    observed = []
+
+    async def fake_stream(*args, **kwargs):
+        tools = {item["function"]["name"] for item in kwargs["tools"]}
+        observed.append(tools)
+        assert "Available tools:" not in kwargs["system_prompt"]
+        if len(observed) == 1:
+            yield '{"name":"discover_tools","arguments":{"query":"calculate"}}'
+        elif len(observed) == 2:
+            yield '{"name":"calculate","arguments":{"expression":"3 + 4"}}'
+        else:
+            yield "Sete."
+
+    monkeypatch.setattr(ollama_client, "chat_stream", fake_stream)
+    conv = conversation_store.create_conversation(title="Descoberta cirúrgica")
+    try:
+        events = await _collect(conv["id"], "Confira isso.")
+        assert observed == [
+            {"discover_tools"}, {"discover_tools", "calculate"}, {"discover_tools", "calculate"},
+        ]
+        assert events[-1]["content"] == "Sete."
+        assert any(e.get("tool") == "calculate" and e["status"] == "success"
+                   for e in events if e["type"] == "tool_result")
+    finally:
+        conversation_store.delete_conversation(conv["id"])
+
+
 @pytest.mark.asyncio
 async def test_raw_json_tool_call_is_parsed_and_executed(monkeypatch):
     _install_context(monkeypatch)
@@ -151,17 +194,24 @@ async def test_model_without_tools_support_falls_back(monkeypatch):
         rounds["n"] += 1
         if rounds["n"] == 1:
             raise RuntimeError("model does not support tools")
-        yield "Resposta sem ferramentas."
+        assert kwargs["tools"] is None
+        assert "Available tools:" in kwargs["system_prompt"]
+        assert '"name":"calculate"' in kwargs["system_prompt"]
+        if rounds["n"] == 2:
+            yield '{"name":"calculate","arguments":{"expression":"1+1"}}'
+        else:
+            yield "Dois."
 
     monkeypatch.setattr(ollama_client, "chat_stream", fake_stream)
 
     conv = conversation_store.create_conversation(title="Sem tools")
-    events = await _collect(conv["id"], "Olá.")
+    events = await _collect(conv["id"], "Calcule 1+1.")
 
     notices = [e for e in events if e["type"] == "notice"]
     assert notices and "não suporta" in notices[0]["message"]
+    assert any(e["type"] == "tool_result" and e["status"] == "success" for e in events)
     assert events[-1]["type"] == "done"
-    assert events[-1]["content"] == "Resposta sem ferramentas."
+    assert events[-1]["content"] == "Dois."
     conversation_store.delete_conversation(conv["id"])
 
 
@@ -179,7 +229,7 @@ async def test_tool_round_limit_prevents_infinite_loop(monkeypatch):
     monkeypatch.setattr(ollama_client, "chat_stream", fake_stream)
 
     conv = conversation_store.create_conversation(title="Loop")
-    events = await _collect(conv["id"], "Loop.")
+    events = await _collect(conv["id"], "Calcule 1+1.")
     calls = [e for e in events if e["type"] == "tool_call"]
     notices = [e for e in events if e["type"] == "notice"]
     assert len(calls) <= 3

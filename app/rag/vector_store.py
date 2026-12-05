@@ -102,8 +102,18 @@ def _keyword_score(query: str, text: str) -> float:
     return round(min(1.0, 0.7 * coverage + 0.2 * frequency + phrase), 4)
 
 
+def embeddings_available():
+    if not ollama_client.local:
+        return True
+    from app.models.llama_cpp_client import llama_cpp_client
+    from app.models.llama_cpp_server_client import llama_cpp_server
+    return not (llama_cpp_server.resident or llama_cpp_client.available)
+
+
 async def _try_embedding(text: str) -> Optional[List[float]]:
     """Embedding from Ollama, or None when it is missing/offline/failing."""
+    if not embeddings_available():
+        return None
     try:
         vector = await ollama_client.generate_embeddings(text)
     except Exception as exc:

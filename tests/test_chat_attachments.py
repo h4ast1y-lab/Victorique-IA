@@ -45,7 +45,8 @@ def fake_claude(monkeypatch):
     calls = []
 
     async def fake_run_turn(conversation_id, user_message, project_id, personality_id,
-                            deep_thinking=False, attachments=None):
+                            deep_thinking=False, attachments=None, *, managed_voice=False,
+                            conversation_language="pt"):
         calls.append({"conversation_id": conversation_id, "message": user_message,
                       "attachments": attachments})
         yield 'data: {"type": "done", "content": "Vi."}\n\n'
@@ -155,7 +156,7 @@ def _rows(client, *uploads):
     return rows
 
 
-def test_claude_gets_image_blocks_and_document_previews(client):
+def test_claude_gets_image_blocks_and_document_metadata(client):
     big = _png(size=(3000, 1000))
     rows = _rows(client, ("foto.png", big, "image/png"),
                  ("caso.docx", _docx_bytes(), "application/octet-stream"))
@@ -168,12 +169,32 @@ def test_claude_gets_image_blocks_and_document_previews(client):
     assert max(shrunk.size) == attachments.MAX_IMAGE_SIDE
     text = content[-1]["text"]
     assert text.startswith("O que acha?") and "foto.png" in text
-    assert "caso.docx" in text and "O culpado é o mordomo." in text
+    assert "caso.docx" in text and "O culpado é o mordomo." not in text
     assert str(attachments.path_of(rows[1])) in text
 
     only_doc = build_user_content("", rows[1:])
-    assert isinstance(only_doc, str) and "O culpado é o mordomo." in only_doc
+    assert isinstance(only_doc, str) and "O culpado é o mordomo." not in only_doc
     assert build_user_content("oi", None) == "oi"
+
+
+async def test_retrieval_searches_past_the_attachment_opening_and_isolates_chats(client):
+    from app.memory.conversation_store import conversation_store
+    from app.rag.retrieval import retrieve
+
+    raw = ("Um capítulo inicial sobre jardinagem e plantas. " * 125
+           + "\nO catalisador de cobalto eleva o rendimento para 93%.")
+    row, = _rows(client, ("experimento.txt", raw.encode("utf-8"), "text/plain"))
+    conv = conversation_store.create_conversation(title="Pesquisa")
+    other = conversation_store.create_conversation(title="Outra pesquisa")
+    attachments.bind([row["id"]], conv["id"])
+    found = await retrieve("Qual o rendimento do catalisador?", conversation_id=conv["id"], include_library=False)
+    assert any("93%" in item["excerpt"] for item in found["excerpts"])
+    assert (await retrieve("catalisador", conversation_id=other["id"], include_library=False))["excerpts"] == []
+    batch = await retrieve("", document="experimento.txt", conversation_id=conv["id"], include_library=False)
+    assert batch["next_offset"] is not None
+    following = await retrieve("", document="experimento.txt", conversation_id=conv["id"], include_library=False,
+                               offset=batch["next_offset"])
+    assert following["excerpts"]
 
 
 @pytest.mark.asyncio
@@ -234,6 +255,13 @@ def test_local_models_get_the_note_and_ollama_the_images(client):
 
     messages = [{"role": "user", "content": "veja"}]
     _attach_to_last_user_message(messages, rows, "llama-cpp-server")
+    text, image = messages[-1]["content"]
+    assert text["type"] == "text" and "a.png" in text["text"]
+    assert image["type"] == "image_url"
+    assert image["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+    messages = [{"role": "user", "content": "veja"}]
+    _attach_to_last_user_message(messages, rows, "llama-cpp")
     assert "images" not in messages[-1] and "não recebe imagens" in messages[-1]["content"]
 
 
@@ -252,3 +280,100 @@ def test_history_mentions_older_attachments(client, fake_claude):
     exported = json.loads(conversation_store.export_conversation(conv_id, "json"))
     assert exported["messages"][0]["attachments"][0]["name"] == "mapa.png"
     assert "Anexos: mapa.png" in conversation_store.export_conversation(conv_id, "md")
+
+def test_ollama_switches_only_image_turn_to_installed_local_vision_model(client, monkeypatch):
+    from app.models.ollama_client import ollama_client
+
+    async def capability(model):
+        return model == "qwen3.5:4b"
+
+    async def answer(messages, model, **kwargs):
+        assert model == "qwen3.5:4b"
+        assert messages[-1]["images"]
+        assert "Descreva a imagem" in messages[-1]["content"]
+        yield "Imagem recebida."
+
+    monkeypatch.setattr(ollama_client, "vision_capability", capability)
+    monkeypatch.setattr(ollama_client, "local", True)
+    monkeypatch.setattr(ollama_client, "chat_stream", answer)
+    image = _upload(client, "quadro.png", _png(), "image/png").json()
+    result = client.post("/api/chat", json={
+        "backend": "ollama", "model": "modelo-textual", "message": "",
+        "attachments": [image["id"]], "enable_rag": False,
+    })
+    assert result.is_success
+    events = [json.loads(line[6:]) for line in result.text.splitlines() if line.startswith("data: ")]
+    assert events[0]["model"] == "qwen3.5:4b" and events[0]["vision_fallback"]
+    assert "Imagem recebida." in events[-1]["content"]
+
+def test_image_metadata_has_no_document_instruction_or_filesystem_path(client):
+    picture, document = _rows(client, ("foto.png", _png(), "image/png"),
+                              ("notas.txt", b"Texto", "text/plain"))
+    note = attachments.prompt_note([picture])
+    assert "Analise as imagens anexadas diretamente" in note
+    assert "índice" not in note and str(attachments.path_of(picture)) not in note
+
+    unavailable = attachments.prompt_note([picture], images_inline=False)
+    assert "imagem indisponível" in unavailable
+    assert str(attachments.path_of(picture)) not in unavailable
+
+    mixed = attachments.prompt_note([picture, document])
+    assert "Consulte o índice" in mixed and str(attachments.path_of(document)) in mixed
+    assert str(attachments.path_of(picture)) not in mixed
+
+@pytest.mark.parametrize("has_projector", [False, True])
+def test_llama_image_uses_projector_or_local_ollama(client, monkeypatch, tmp_path, has_projector):
+    from app import main
+    from app.models.llama_vision import OLLAMA_VISION_MODEL
+
+    projector = tmp_path / "projector.gguf"
+    if has_projector:
+        projector.touch()
+    monkeypatch.setattr(main.llama_cpp_server, "mmproj_path", projector)
+    monkeypatch.setattr(main.ollama_client, "local", True)
+    decisions = []
+
+    async def vision(model):
+        assert model == OLLAMA_VISION_MODEL
+        return True
+
+    async def prepare(backend):
+        decisions.append(backend)
+
+    async def chat(**kwargs):
+        decisions.append(kwargs)
+        yield main.sse_event({"type": "done", "content": "Recebi a imagem."})
+
+    monkeypatch.setattr(main.ollama_client, "vision_capability", vision)
+    monkeypatch.setattr(main, "_prepare_local_models", prepare)
+    monkeypatch.setattr(main.assistant_engine, "chat_stream", chat)
+    image = _upload(client, "amostra.png", _png(), "image/png").json()
+    result = client.post("/api/chat", json={
+        "backend": "llama-cpp", "message": "O que há na imagem?", "attachments": [image["id"]],
+    })
+    assert result.is_success and "Recebi a imagem" in result.text
+    backend, turn = decisions
+    assert backend == turn["backend"] == ("llama-cpp-server" if has_projector else "ollama")
+    assert bool(turn.get("routed_vision")) is not has_projector
+    assert turn["turn_settings"]["backend"] == "llama-cpp"
+    if not has_projector:
+        assert turn["model"] == OLLAMA_VISION_MODEL
+
+
+def test_projector_for_known_gguf_is_detected_and_uses_cpu(tmp_path):
+    from app.models.llama_cpp_server_client import LlamaCppServerClient
+    from app.models.llama_vision import MODEL_NAME, PROJECTOR_NAME
+
+    model = tmp_path / MODEL_NAME
+    model.touch()
+    projector = tmp_path / PROJECTOR_NAME
+    projector.touch()
+    runner = LlamaCppServerClient(model_path=model)
+    args = runner.build_args()
+    assert runner.vision_projector == projector
+    assert args[args.index("--mmproj") + 1] == str(projector)
+    assert "--no-mmproj-offload" in args
+
+    missing = LlamaCppServerClient(model_path=model, mmproj_path=tmp_path / "missing.gguf")
+    assert not missing.status()["image_enabled"]
+    assert "--mmproj" not in missing.build_args()

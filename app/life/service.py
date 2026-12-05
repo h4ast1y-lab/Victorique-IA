@@ -224,6 +224,13 @@ class LifeService:
     async def _write(self, candidate, prefs, ui, *, allow_silence: bool):
         category = candidate["category"]
         persona, backend, extra = self._context(prefs, ui, category)
+        if category == "musica" and backend in {"codex", "api"}:
+            from app.models.llama_cpp_server_client import llama_cpp_server
+            from app.models.ollama_client import ollama_client
+            if llama_cpp_server.available:
+                backend = "llama-cpp-server"
+            elif ollama_client.local:
+                backend = "ollama"
         return await generator.generate(
             category,
             candidate.get("facts") or {},
@@ -254,6 +261,8 @@ class LifeService:
         cfg = LifeConfig.from_prefs(prefs)
         result = await self._write(candidate, prefs, ui, allow_silence=False)
         if not result:
+            if category == "musica":
+                raise ValueError("O modelo não gerou um comentário. Confira se a geração por IA está habilitada e o motor está disponível.")
             raise ValueError("Não há falas desse tipo no banco.")
         s = self._signals(ui)
         self.policy.delivered(candidate, result["fala"], s, cfg, forced=True)

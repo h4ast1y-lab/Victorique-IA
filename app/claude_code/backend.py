@@ -249,6 +249,14 @@ class _Turn:
             self._user(message)
         elif isinstance(message, ResultMessage):
             self.session_id = message.session_id or self.session_id
+            from app.models.events import TokenUsage
+            usage = message.usage or {}
+            prompt = usage.get("input_tokens")
+            if type(prompt) is int:
+                prompt += (usage.get("cache_read_input_tokens") or 0) + (usage.get("cache_creation_input_tokens") or 0)
+            counts = TokenUsage.from_counts(prompt, usage.get("output_tokens"))
+            if counts is not None:
+                self._out(counts.event())
             if message.is_error and not self.cancelled:
                 detail = message.result or "; ".join(message.errors or []) or message.subtype
                 self.error = friendly_error(detail)
@@ -400,6 +408,8 @@ class ClaudeCodeBackend:
         personality_id: Optional[str],
         deep_thinking: bool = False,
         attachments: Optional[List[Dict[str, Any]]] = None,
+        managed_voice: bool = False,
+        conversation_language: str = "pt",
     ) -> AsyncGenerator[str, None]:
         """Yields SSE strings. The caller has already saved the user message."""
         queue: asyncio.Queue = asyncio.Queue()
@@ -408,6 +418,8 @@ class ClaudeCodeBackend:
         resume = conversation_store.get_claude_session(conversation_id)
         history = conversation_store.get_messages(conversation_id, limit=30)
         append_prompt = build_append_prompt(project_id, personality_id, history)
+        if conversation_language == "ja":
+            append_prompt += "\n\nResponda em japonês natural."
         # A new session (first Claude turn after chatting in another mode, or a
         # lost session) gets the conversation so far; a resumed one has it.
         transcript = recent_transcript(history, user_message)
@@ -416,7 +428,8 @@ class ClaudeCodeBackend:
 
         def make_options(resume_id: Optional[str]):
             return build_options(
-                append_prompt=append_prompt, resume=resume_id, bridge=bridge, project_id=project_id
+                append_prompt=append_prompt, resume=resume_id, bridge=bridge, project_id=project_id,
+                conversation_id=conversation_id,
             )
 
         consumer: Optional[asyncio.Task] = None
@@ -451,7 +464,8 @@ class ClaudeCodeBackend:
                     conversation_store.set_claude_session(conversation_id, turn.session_id)
                 if not content.strip():
                     content = THOUGHT_ONLY_NOTE if turn.router.thought else NO_TEXT_FALLBACK
-                if settings.tts_enabled and settings.tts_speak_responses and tts_engine.available:
+                if (not managed_voice and content != THOUGHT_ONLY_NOTE and settings.tts_enabled
+                        and settings.tts_speak_responses and tts_engine.available):
                     tts_engine.speak_async(content)
 
             saved = self._save(conversation_id, content, turn)

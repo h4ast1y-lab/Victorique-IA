@@ -12,6 +12,7 @@ xlrd>=2.0.2
 pytesseract>=0.3.13
 Pillow>=11.0.0
 numpy>=2.1.0
+audioop-lts>=0.2.1; python_version >= "3.13"
 python-multipart>=0.0.20
 pytest>=8.3.0
 # Canal ao vivo da ponte do Spicetify (WebSocket); sem ele a ponte usa POST.
@@ -21,16 +22,14 @@ pytest-asyncio>=0.24.0
 # Modo Claude Code (traz o Claude Code empacotado; ~170 MB)
 claude-agent-sdk==0.2.187
 
-# Voz (TTS/STT) - instalados e funcionando neste ambiente
-pyttsx3>=2.99
+# Áudio local. O Faster Whisper e o Chatterbox usam ambientes isolados.
 SpeechRecognition>=3.17.0
+sounddevice>=0.5,<1
+av>=11
+pywin32>=311; sys_platform == "win32"
 
-# llama.cpp (backend alternativo de modelos GGUF) e áudio de microfone.
-# Não há wheels pré-compiladas para Python 3.15 neste ambiente; instale
-# manualmente quando disponível:
-#   pip install llama-cpp-python pyaudio
+# Biblioteca opcional do llama.cpp; o backend llama-server usa seu próprio binário.
 # llama-cpp-python>=0.3.0
-# pyaudio>=0.2.14
 
 # Opcional: a música do Spotify pelos controles de mídia do Windows (SMTC).
 # Sem eles, ela lê pela ponte do Spicetify ou pelo título da janela do Spotify.

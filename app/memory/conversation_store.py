@@ -1,5 +1,8 @@
 import uuid
 import json
+import shutil
+import re
+from app.tools.catalog import normalize
 from datetime import datetime
 from typing import List, Dict, Optional, Any
 from app.memory.database import get_connection
@@ -99,6 +102,7 @@ class ConversationStore:
         reasoning: Optional[str] = None,
         reasoning_seconds: Optional[float] = None,
         attachments: Optional[List[Dict[str, Any]]] = None,
+        turn: Optional[dict] = None,
     ) -> Dict[str, Any]:
         msg_id = str(uuid.uuid4())
         now = datetime.now().isoformat()
@@ -120,11 +124,11 @@ class ConversationStore:
                 """
                 INSERT INTO messages
                     (id, conversation_id, role, content, sources_json, tool_trace_json,
-                     reasoning, reasoning_seconds, attachments_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     reasoning, reasoning_seconds, attachments_json, turn_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (msg_id, conversation_id, role, content, sources_json, tool_trace_json,
-                 reasoning, reasoning_seconds, attachments_json, now)
+                 reasoning, reasoning_seconds, attachments_json, json.dumps(turn) if turn else None, now)
             )
             # Update parent conversation timestamp
             conn.execute(
@@ -155,7 +159,7 @@ class ConversationStore:
                 """
                 SELECT id, conversation_id, role, content, sources_json,
                        tool_trace_json, reasoning, reasoning_seconds, attachments_json,
-                       created_at
+                       turn_json, created_at
                 FROM messages
                 WHERE conversation_id = ?
                 ORDER BY created_at DESC, rowid DESC
@@ -186,8 +190,112 @@ class ConversationStore:
                     item["attachments"] = json.loads(raw_attachments) if raw_attachments else None
                 except json.JSONDecodeError:
                     item["attachments"] = None
+                raw_turn = item.pop("turn_json", None)
+                item["turn"] = json.loads(raw_turn) if raw_turn else None
                 messages.append(item)
             return messages
+
+    def fork_turn(self, conversation_id: str, message_id: str) -> dict:
+        """Copy the history before a user turn and its attachments into a new chat."""
+        from app.core import attachments
+        target = str(uuid.uuid4())
+        now = datetime.now().isoformat()
+        copied = {}
+        created_files = []
+        try:
+            with get_connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conversation = conn.execute("SELECT * FROM conversations WHERE id=?", (conversation_id,)).fetchone()
+                rows = conn.execute(
+                    "SELECT * FROM messages WHERE conversation_id=? ORDER BY created_at, rowid",
+                    (conversation_id,),
+                ).fetchall()
+                cutoff = next((i for i, row in enumerate(rows) if row["id"] == message_id and row["role"] == "user"), None)
+                if conversation is None or cutoff is None:
+                    raise ValueError("Mensagem de usuário não encontrada nesta conversa.")
+                title = f"{conversation['title'][:105]} (variação)"
+                conn.execute(
+                    """INSERT INTO conversations (id, title, project_id, personality_id, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (target, title, conversation["project_id"], conversation["personality_id"], now, now),
+                )
+                for i, row in enumerate(rows[:cutoff + 1]):
+                    public_files = []
+                    for info in json.loads(row["attachments_json"] or "[]"):
+                        original_id = info["id"]
+                        if original_id not in copied:
+                            original = conn.execute(
+                                "SELECT * FROM chat_attachments WHERE id=? AND conversation_id=?",
+                                (original_id, conversation_id),
+                            ).fetchone()
+                            if original is None:
+                                raise ValueError("Um anexo da mensagem já não está disponível.")
+                            new = dict(original, id=uuid.uuid4().hex, conversation_id=target)
+                            path = attachments.path_of(new)
+                            if path.parent != attachments.ATTACH_DIR / new["id"]:
+                                raise ValueError("Caminho do anexo inválido.")
+                            path.parent.mkdir(parents=True)
+                            created_files.append(path)
+                            shutil.copy2(attachments.path_of(dict(original)), path)
+                            conn.execute(
+                                """INSERT INTO chat_attachments (id, conversation_id, name, stored_name, kind, mime, size, created_at)
+                                   VALUES (:id, :conversation_id, :name, :stored_name, :kind, :mime, :size, :created_at)""",
+                                new,
+                            )
+                            conn.execute(
+                                """INSERT INTO chat_document_chunks (attachment_id, chunk_index, page_number, content, embedding_json)
+                                   SELECT ?, chunk_index, page_number, content, embedding_json FROM chat_document_chunks
+                                   WHERE attachment_id=?""",
+                                (new["id"], original_id),
+                            )
+                            copied[original_id] = attachments.public(new)
+                        public_files.append(copied[original_id])
+                    if i == cutoff:
+                        turn = json.loads(row["turn_json"] or "{}")
+                        return {"conversation_id": target, "message": row["content"], "attachments": public_files,
+                                "project_id": conversation["project_id"], "personality_id": conversation["personality_id"],
+                                "turn": turn}
+                    fields = dict(row, id=str(uuid.uuid4()), conversation_id=target,
+                                  attachments_json=json.dumps(public_files) if public_files else None)
+                    conn.execute(
+                        """INSERT INTO messages (id, conversation_id, role, content, sources_json, tool_trace_json,
+                                                 reasoning, reasoning_seconds, attachments_json, turn_json, created_at)
+                           VALUES (:id, :conversation_id, :role, :content, :sources_json, :tool_trace_json,
+                                   :reasoning, :reasoning_seconds, :attachments_json, :turn_json, :created_at)""",
+                        fields,
+                    )
+        except Exception:
+            for path in created_files:
+                try:
+                    path.unlink(missing_ok=True)
+                    path.parent.rmdir()
+                except OSError:
+                    pass
+            raise
+
+    def search_history(self, conversation_id: str, query: str) -> list[dict]:
+        """Return short, relevant excerpts from this conversation only."""
+        words = set(re.findall(r"\w{3,}", normalize(query[:400]))) - {
+            "que", "qual", "quais", "como", "uma", "dos", "das", "para", "sobre",
+        }
+        if not conversation_id or not words:
+            return []
+        with get_connection() as conn:
+            rows = conn.execute(
+                "SELECT id, role, content FROM messages WHERE conversation_id=? ORDER BY created_at DESC, rowid DESC",
+                (conversation_id,),
+            ).fetchall()
+        hits = []
+        for index, row in enumerate(rows[1:]):
+            sentences = re.split(r"(?<=[.!?])\s+|\n+", row["content"])
+            best_score, best = max(
+                ((len(words & set(re.findall(r"\w{3,}", normalize(line)))), line)
+                 for line in sentences),
+                default=(0, ""),
+            )
+            if best_score:
+                hits.append((-best_score, index, {"role": row["role"], "excerpt": best.strip()[:360]}))
+        return [item for _, _, item in sorted(hits)[:4]]
 
     def search_conversations(
         self, query: str, project_id: Optional[str] = None
@@ -239,7 +347,10 @@ class ConversationStore:
                 if m.get("sources"):
                     lines.append("\n**Fontes consultadas:**")
                     for s in m["sources"]:
-                        lines.append(f"- *{s.get('document', 'Documento')}* (pág. {s.get('page', '?')})")
+                        if s.get("url"):
+                            lines.append(f"- {s.get('title') or 'Fonte na web'} — {s['url']}")
+                        else:
+                            lines.append(f"- *{s.get('document', 'Documento')}* (pág. {s.get('page', '?')})")
                     lines.append("\n")
             return "\n".join(lines)
         else:

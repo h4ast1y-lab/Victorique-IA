@@ -6,7 +6,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 # Caminho padrão da instalação local do llama.cpp (já presente na máquina).
 DEFAULT_LLAMA_CPP_DIR = Path(
-    os.environ.get("LLAMA_CPP_DIR", r"C:\Users\Usuário\llama.cpp")
+    os.environ.get("LLAMA_CPP_DIR", str(Path.home() / "llama.cpp"))
 )
 DEFAULT_LLAMA_CPP_MODEL = (
     DEFAULT_LLAMA_CPP_DIR / "models" / "Qwen_Qwen3.5-9B-IQ4_XS.gguf"
@@ -48,6 +48,9 @@ class Settings(BaseModel):
     host: str = "127.0.0.1"
     port: int = _env_int("ASSISTANT_PORT", 8765)
     ollama_base_url: str = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+    ollama_thinking: bool | None = {"0": False, "1": True}.get(
+        os.environ.get("ASSISTANT_OLLAMA_THINK", "").strip()
+    )
     # Requested by the user and verified as installed on this machine.
     # qwen2.5-coder:7b needs ~5.2 GB VRAM at 4096 ctx, so the GTX 1660 Super
     # (6 GB) offloads part of the layers to CPU. qwen2.5:3b runs 100% on GPU.
@@ -114,9 +117,12 @@ class Settings(BaseModel):
     ]
 
     # ----------------- Voz (TTS + STT) -----------------
-    # Síntese de fala (texto -> áudio) via pyttsx3/SAPI5 (offline, Windows).
-    tts_enabled: bool = os.environ.get("ASSISTANT_TTS", "1").lower() not in (
-        "0", "false", "no"
+    # A ativação da síntese offline precisa ser explícita.
+    tts_enabled: bool = os.environ.get("ASSISTANT_TTS", "0").lower() in (
+        "1", "true", "yes"
+    )
+    tts_spontaneous_enabled: bool = os.environ.get("ASSISTANT_TTS_SPONTANEOUS", "0").lower() in (
+        "1", "true", "yes"
     )
     # Reconhecimento de fala (áudio -> texto) via SpeechRecognition (offline).
     stt_enabled: bool = os.environ.get("ASSISTANT_STT", "1").lower() not in (
@@ -130,7 +136,7 @@ class Settings(BaseModel):
     # ----------------- llama.cpp (backend padrão agora) -----------------
     # Caminho para o executável llama-server.exe (instalação local já presente).
     llama_cpp_dir: str = os.environ.get(
-        "LLAMA_CPP_DIR", r"C:\Users\Usuário\llama.cpp"
+        "LLAMA_CPP_DIR", str(Path.home() / "llama.cpp")
     )
     llama_cpp_server_exe: str = os.environ.get(
         "LLAMA_CPP_SERVER_EXE", ""
@@ -143,7 +149,7 @@ class Settings(BaseModel):
     llama_cpp_host: str = os.environ.get("LLAMA_CPP_HOST", "127.0.0.1")
     llama_cpp_port: int = _env_int("LLAMA_CPP_PORT", 8899)
     llama_cpp_n_ctx: int = _env_int("LLAMA_CPP_N_CTX", 8192)
-    llama_cpp_n_gpu_layers: int = _env_int("LLAMA_CPP_N_GPU_LAYERS", 33)
+    llama_cpp_n_gpu_layers: str = os.environ.get("LLAMA_CPP_N_GPU_LAYERS", "auto")
     # Backend padrão: "llama-cpp" usa o servidor local; "ollama" usa o Ollama.
     default_backend: str = os.environ.get(
         "ASSISTANT_DEFAULT_BACKEND", "llama-cpp"
@@ -181,6 +187,6 @@ class Settings(BaseModel):
 
 
 # Backends accepted by the chat API and the mode selector.
-VALID_BACKENDS = ("llama-cpp", "llama-cpp-server", "ollama", "claude-code", "codex")
+VALID_BACKENDS = ("llama-cpp", "llama-cpp-server", "ollama", "claude-code", "codex", "api")
 
 settings = Settings()

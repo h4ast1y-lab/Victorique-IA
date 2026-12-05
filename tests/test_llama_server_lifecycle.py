@@ -89,6 +89,28 @@ def test_concurrent_blocking_starts_spawn_one_process(fake_server):
     assert len(spawned) == 1
 
 
+def test_stopping_during_initial_checks_prevents_a_late_spawn(fake_server, monkeypatch):
+    client, spawned = fake_server
+    checking = threading.Event()
+    continue_check = threading.Event()
+
+    def check_port():
+        checking.set()
+        assert continue_check.wait(3)
+        return False
+
+    monkeypatch.setattr(client, "_kill_orphan_on_port", check_port)
+    client.start_in_background()
+    try:
+        assert checking.wait(3)
+        client.stop()
+    finally:
+        continue_check.set()
+    with client._start_lock:
+        assert not spawned
+        assert not client.resident
+
+
 def test_server_output_goes_to_a_log_file(fake_server, tmp_path):
     client, spawned = fake_server
     assert client.start(wait_seconds=5) is True
@@ -444,3 +466,26 @@ def test_mode_switch_turns_local_server_on_and_off(client, monkeypatch):
         assert calls == ["start", "stop"]  # auto-start off: the first message starts it
     finally:
         client.post("/api/settings", json={"default_backend": before})
+
+
+def test_mode_switch_confirms_ollama_unloaded_before_llama_starts(client, monkeypatch):
+    from app import main
+
+    calls = []
+
+    async def unload(**kwargs):
+        calls.append("unloaded")
+
+    monkeypatch.setattr(main.settings, "llama_cpp_auto_start", True)
+    monkeypatch.setattr(main.ollama_client, "unload_chat_models", unload)
+    monkeypatch.setattr(main.llama_cpp_server, "start_in_background", lambda **kw: calls.append("start"))
+    monkeypatch.setattr(main.llama_cpp_server, "stop", lambda: calls.append("stop"))
+    previous = client.get("/api/settings").json()["default_backend"]
+    try:
+        client.post("/api/settings", json={"default_backend": "ollama"})
+        calls.clear()
+        response = client.post("/api/settings", json={"default_backend": "llama-cpp-server"})
+        assert response.is_success
+        assert calls == ["unloaded", "start"]
+    finally:
+        client.post("/api/settings", json={"default_backend": previous})

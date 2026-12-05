@@ -24,7 +24,8 @@ def extra_dirs() -> List[str]:
 
 
 def build_options(
-    *, append_prompt: str, resume: Optional[str], bridge: Any, project_id: Optional[str]
+    *, append_prompt: str, resume: Optional[str], bridge: Any, project_id: Optional[str],
+    conversation_id: Optional[str] = None,
 ) -> ClaudeAgentOptions:
     kwargs = dict(
         system_prompt={"type": "preset", "preset": "claude_code", "append": append_prompt},
@@ -35,7 +36,7 @@ def build_options(
         # protected-path guard), so the mode is always "default".
         permission_mode="default",
         can_use_tool=bridge.can_use_tool,
-        mcp_servers={"victorique": create_victorique_server(project_id)},
+        mcp_servers={"victorique": create_victorique_server(project_id, conversation_id)},
         allowed_tools=list(VICTORIQUE_TOOL_NAMES),
         include_partial_messages=True,
         resume=resume,
