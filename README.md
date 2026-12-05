@@ -11,7 +11,11 @@ Assistente pessoal para Windows com chat, documentos, ferramentas, voz local e u
 
 ## Instalação
 
-Em um terminal na pasta do projeto:
+Extraia o pacote no Windows e abra `Instalar.bat`. Escolha a pasta e clique em **Verificar** ou **Instalar / reparar**. O assistente procura um Python de 64 bits e o WebView2. Se faltarem, usa o WinGet para instalá-los. Também prepara o ambiente Python, verifica as bibliotecas e cria um atalho no menu Iniciar. A instalação do Ollama é opcional. Marque **Baixar modelo visual Qwen 3.5 4B** se quiser analisar imagens localmente. Essa opção instala o Ollama se faltar e baixa o modelo apenas se ele ainda não estiver no computador. Voz e outros modelos são configurados dentro da Victorique.
+
+Em computadores sem WinGet, instale [Python](https://www.python.org/downloads/windows/) e [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/) pelos instaladores oficiais e execute a verificação novamente.
+
+Para instalar manualmente, abra um terminal na pasta do projeto:
 
 ```powershell
 py -3.13 -m venv .venv
@@ -54,6 +58,12 @@ A interface local usa `127.0.0.1:8765` por padrão. Em `run.bat`, o serviço Oll
 - **API personalizada** aceita endpoints compatíveis com Chat Completions. Configure URL, modelo e chave em **Configurações → Modelo e respostas**. A chave é protegida com o mecanismo do Windows. Cada provedor pode oferecer recursos diferentes.
 
 Claude Code, Codex, APIs externas e ferramentas de internet podem enviar conteúdo ao serviço correspondente. Analise a configuração e as permissões antes de usá-los.
+
+## Imagens e tela
+
+Anexe, arraste ou cole uma imagem no chat. O botão de captura pede que você escolha uma janela ou tela, adiciona uma imagem à bandeja de anexos e encerra a captura. Revise a imagem e só então envie a pergunta. Na janela desktop sem o seletor de captura, use **Win + Shift + S** para recortar a área e **Ctrl + V** no campo da mensagem.
+
+Use Claude Code, Codex, um modelo Ollama com visão ou uma API compatível com imagens. No llama.cpp-server, configure `LLAMA_CPP_MMPROJ` no `.env` com o caminho para o projetor multimodal correspondente ao GGUF. Nos motores externos, o anexo é enviado ao provedor com o turno.
 
 ## Documentos e histórico
 

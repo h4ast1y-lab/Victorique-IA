@@ -123,6 +123,7 @@ function setupEventListeners() {
   $('btnSaveProject').addEventListener('click', saveProject);
   $('btnSaveMemory').addEventListener('click', saveMemory);
 
+  $('btnCaptureScreen').addEventListener('click', captureChatScreen);
   $('btnAttachChat').addEventListener('click', () => chatFileInput.click());
   chatFileInput.addEventListener('change', (e) => {
     addChatFiles(e.target.files);
@@ -277,6 +278,42 @@ function addChatFiles(fileList) {
   }
   renderAttachTray();
   chatInput.focus();
+}
+
+async function captureChatScreen() {
+  const button = $('btnCaptureScreen');
+  const pasteHint = 'No Windows, pressione Win + Shift + S, selecione uma região e cole aqui com Ctrl + V.';
+  if (!navigator.mediaDevices?.getDisplayMedia) {
+    toast(pasteHint);
+    chatInput.focus();
+    return;
+  }
+  button.disabled = true;
+  let stream;
+  let video;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({video: true, audio: false});
+    video = document.createElement('video');
+    video.muted = true;
+    video.srcObject = stream;
+    await video.play();
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    if (!canvas.width || !canvas.height) throw new Error('Quadro de tela vazio');
+    canvas.getContext('2d').drawImage(video, 0, 0);
+    stream.getTracks().forEach(track => track.stop());
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    if (!blob) throw new Error('Falha ao preparar a captura');
+    addChatFiles([new File([blob], 'captura-de-tela.png', {type: 'image/png'})]);
+  } catch (_) {
+    toast(pasteHint);
+    chatInput.focus();
+  } finally {
+    stream?.getTracks().forEach(track => track.stop());
+    if (video) video.srcObject = null;
+    button.disabled = false;
+  }
 }
 
 async function uploadChatFile(item, file) {

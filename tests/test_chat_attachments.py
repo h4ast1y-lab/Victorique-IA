@@ -255,6 +255,13 @@ def test_local_models_get_the_note_and_ollama_the_images(client):
 
     messages = [{"role": "user", "content": "veja"}]
     _attach_to_last_user_message(messages, rows, "llama-cpp-server")
+    text, image = messages[-1]["content"]
+    assert text["type"] == "text" and "a.png" in text["text"]
+    assert image["type"] == "image_url"
+    assert image["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+    messages = [{"role": "user", "content": "veja"}]
+    _attach_to_last_user_message(messages, rows, "llama-cpp")
     assert "images" not in messages[-1] and "não recebe imagens" in messages[-1]["content"]
 
 

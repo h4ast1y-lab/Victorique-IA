@@ -254,6 +254,16 @@ class OllamaClient:
                         except json.JSONDecodeError:
                             continue
 
+    async def vision_capability(self, model: str) -> bool | None:
+        """Return None when the runner cannot report model capabilities."""
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                response = await client.post(f"{self.base_url}/api/show", json={"model": model})
+            capabilities = response.json().get("capabilities") if response.is_success else None
+        except (httpx.RequestError, ValueError):
+            return None
+        return "vision" in capabilities if isinstance(capabilities, list) else None
+
     async def generate_embeddings_batch(self, texts: list[str]) -> list[list[float]]:
         if self.recently_down():
             return []

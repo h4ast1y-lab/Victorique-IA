@@ -144,7 +144,7 @@ def _attach_to_last_user_message(messages: List[Dict[str, Any]], files: List[Dic
         if message.get("role") != "user":
             continue
         pictures = chat_attachments.images(files)
-        inline = backend_name in {"api", "ollama"} and bool(pictures)
+        inline = backend_name in {"api", "ollama", "llama-cpp-server"} and bool(pictures)
         note = chat_attachments.prompt_note(files, images_inline=inline)
         if pictures and not inline:
             note += ("\n(Este motor local não recebe imagens: diga ao usuário que, para ver a "
@@ -153,7 +153,7 @@ def _attach_to_last_user_message(messages: List[Dict[str, Any]], files: List[Dic
         short = chat_attachments.history_note([chat_attachments.public(f) for f in files])
         content = (message.get("content") or "").replace(short, "").strip()
         message["content"] = (content + "\n\n" + note).strip()
-        if inline and backend_name == "api":
+        if inline and backend_name in {"api", "llama-cpp-server"}:
             from app.core.attachments import image_base64
             parts = [{"type": "text", "text": message["content"]}]
             for picture in pictures:
@@ -483,7 +483,20 @@ class AssistantEngine:
                 tools_enabled = True
                 native_tools = not use_llama_cpp_lib
             if files:
-                _attach_to_last_user_message(ctx["messages"], files, backend_name)
+                attachment_backend = backend_name
+                if use_llama_cpp_server and not use_llama_cpp_lib:
+                    attachment_backend = "llama-cpp-server"
+                if chat_attachments.images(files):
+                    vision_error = None
+                    if use_llama_cpp_server and (use_llama_cpp_lib or not llama_cpp_server.status()["image_enabled"]):
+                        vision_error = "Para analisar imagens no llama.cpp, selecione o servidor e configure um projetor multimodal (LLAMA_CPP_MMPROJ)."
+                    elif backend_name == "ollama" and await ollama_client.vision_capability(selected_model) is False:
+                        vision_error = "Esse modelo Ollama aceita apenas texto. Selecione um modelo com visão para analisar a imagem."
+                    if vision_error:
+                        yield _event({"type": "error", "message": vision_error})
+                        yield _event({"type": "done", "conversation_id": conversation_id, "content": ""})
+                        return
+                _attach_to_last_user_message(ctx["messages"], files, attachment_backend)
 
             sources = ctx["sources"] + [
                 {"title": result["title"], "url": result["url"]} for result in web_sources

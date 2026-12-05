@@ -133,6 +133,7 @@ class LlamaCppServerClient:
         n_gpu_layers: int | str = DEFAULT_N_GPU_LAYERS,
         transport: Optional[httpx.AsyncBaseTransport] = None,
         log_path: Optional[str | Path] = None,
+        mmproj_path: Optional[str | Path] = None,
     ):
         # Optional transport for tests (httpx.MockTransport).
         self._transport = transport
@@ -147,6 +148,7 @@ class LlamaCppServerClient:
         self._starting = False
         self.server_exe = Path(server_exe or DEFAULT_SERVER_EXE)
         self.model_path = Path(model_path or DEFAULT_MODEL_PATH)
+        self.mmproj_path = Path(mmproj_path) if mmproj_path else None
         self.host = host
         self.port = port
         self.n_ctx = n_ctx
@@ -176,6 +178,7 @@ class LlamaCppServerClient:
             "server_exe_exists": self.server_exe.is_file(),
             "model_path": str(self.model_path),
             "model_exists": self.model_path.is_file(),
+            "image_enabled": bool(self.mmproj_path and self.mmproj_path.is_file()),
             "host": self.host,
             "port": self.port,
             "n_ctx": self.n_ctx,
@@ -212,6 +215,8 @@ class LlamaCppServerClient:
             "--ctx-size", str(self.n_ctx),
             "--jinja",
         ]
+        if self.mmproj_path:
+            args.extend(("--mmproj", str(self.mmproj_path)))
         if str(self.n_gpu_layers).lower() != "auto":
             args.extend(("-ngl", str(self.n_gpu_layers)))
         return args
@@ -376,6 +381,9 @@ class LlamaCppServerClient:
             logger.error(self._init_error)
             return False
 
+        if self.mmproj_path and not self.mmproj_path.is_file():
+            self._init_error = f"Projetor multimodal não encontrado: {self.mmproj_path}"
+            return False
         args = self.build_args()
         logger.info("Iniciando llama-server: %s", " ".join(args))
 
@@ -654,6 +662,7 @@ class LlamaCppServerClient:
 llama_cpp_server = LlamaCppServerClient(
     server_exe=os.environ.get("LLAMA_CPP_SERVER_EXE"),
     model_path=os.environ.get("LLAMA_CPP_MODEL_PATH"),
+    mmproj_path=os.environ.get("LLAMA_CPP_MMPROJ"),
     host=os.environ.get("LLAMA_CPP_HOST", DEFAULT_HOST),
     port=int(os.environ.get("LLAMA_CPP_PORT", str(DEFAULT_PORT))),
     n_ctx=int(os.environ.get("LLAMA_CPP_N_CTX", str(DEFAULT_N_CTX))),
